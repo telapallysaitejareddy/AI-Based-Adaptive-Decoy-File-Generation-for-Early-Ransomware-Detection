@@ -23,3 +23,8 @@ models/*.pkl
 
 # Generated decoy files
 decoys/*
+
+# Runtime forensics and registry
+forensic/decoy_registry.json
+forensic/attack_timeline.json
+forensic/reports/

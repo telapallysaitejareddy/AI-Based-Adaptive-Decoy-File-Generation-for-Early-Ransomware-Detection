@@ -1,3 +1,4 @@
+import os
 import time
 import xml.etree.ElementTree as ET
 
@@ -10,8 +11,9 @@ import win32evtlog
 
 SECURITY_LOG = "Security"
 
-# Folder to monitor
-MONITORED_ROOT = r"C:\Users\saite\Documents"
+# Dynamically default to the current user's Documents folder, or override via env var
+DEFAULT_DOCS = os.path.join(os.environ.get("USERPROFILE", os.path.expanduser("~")), "Documents")
+MONITORED_ROOT = os.environ.get("DECOY_MONITORED_DIR", DEFAULT_DOCS)
 
 # Windows Security Event ID for object access
 EVENT_QUERY = """
@@ -164,7 +166,10 @@ def get_latest_events():
 # MAIN MONITOR
 # ============================================================
 
-def monitor_file_access():
+def monitor_file_access(target_folder=None, event_callback=None):
+    global MONITORED_ROOT
+    if target_folder:
+        MONITORED_ROOT = target_folder
 
     print("=" * 80)
     print("       AI DECOY SYSTEM - WINDOWS FILE ACCESS MONITOR")
@@ -261,6 +266,13 @@ def monitor_file_access():
 
                         # Display the event
                         print_file_access(data)
+
+                        # Notify external callback if configured
+                        if event_callback and is_monitored_file(data.get("ObjectName", "")):
+                            try:
+                                event_callback(data)
+                            except Exception as cb_err:
+                                print(f"[CALLBACK ERROR] {cb_err}")
 
                     except Exception as event_error:
 
