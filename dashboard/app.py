@@ -72,7 +72,7 @@ target_folder = st.sidebar.text_input("Monitored Folder", value=test_env_dir)
 
 col_s1, col_s2 = st.sidebar.columns(2)
 with col_s1:
-    if st.button("🚀 Deploy Decoys", use_container_width=True):
+    if st.button("🚀 Deploy Decoys"):
         with st.spinner("Generating adaptive lures..."):
             new_decoys = deploy_decoys_to_directory(target_folder)
             st.sidebar.success(f"Deployed {len(new_decoys)} decoys!")
@@ -80,7 +80,7 @@ with col_s1:
             st.rerun()
 
 with col_s2:
-    if st.sidebar.button("🧹 Clear Decoys", use_container_width=True):
+    if st.button("🧹 Clear Decoys"):
         count = remove_all_decoys()
         st.sidebar.warning(f"Cleared {count} decoys.")
         time.sleep(0.5)
@@ -171,17 +171,17 @@ with tab_inventory:
         for path, meta in registry.items():
             integrity = verify_file_integrity(path)
             decoy_rows.append({
-                "Filename": meta.get("filename"),
-                "Type": meta.get("file_type", "").upper(),
-                "Category": meta.get("category", "General").title(),
-                "Status": integrity.get("status", "intact").upper(),
-                "Baseline Entropy": meta.get("entropy_baseline"),
-                "Current Entropy": integrity.get("current_entropy"),
-                "Baseline SHA256": (meta.get("sha256_baseline") or "")[:12] + "...",
-                "Path": path
+                "Filename": str(meta.get("filename", "")),
+                "Type": str(meta.get("file_type", "")).upper(),
+                "Category": str(meta.get("category", "General")).title(),
+                "Status": str(integrity.get("status", "intact")).upper(),
+                "Baseline Entropy": float(meta.get("entropy_baseline") or 0.0),
+                "Current Entropy": float(integrity.get("current_entropy") or 0.0),
+                "Baseline SHA256": str((meta.get("sha256_baseline") or "")[:12] + "..."),
+                "Path": str(path)
             })
         df_decoys = pd.DataFrame(decoy_rows)
-        st.dataframe(df_decoys, use_container_width=True)
+        st.dataframe(df_decoys, width=1200)
 
 # TAB 2: Attack Timeline
 with tab_timeline:
@@ -197,15 +197,17 @@ with tab_timeline:
     else:
         t_rows = []
         for ev in reversed(timeline):
+            pid_val = ev.get("process_id")
+            pid_str = str(pid_val) if pid_val is not None else "N/A"
             t_rows.append({
-                "Timestamp": ev.get("timestamp"),
-                "Severity": ev.get("severity"),
-                "Event Type": ev.get("event_type"),
-                "Description": ev.get("description"),
-                "PID": ev.get("process_id") or "N/A",
-                "Process": ev.get("process_name") or "N/A"
+                "Timestamp": str(ev.get("timestamp", "")),
+                "Severity": str(ev.get("severity", "")),
+                "Event Type": str(ev.get("event_type", "")),
+                "Description": str(ev.get("description", "")),
+                "PID": pid_str,
+                "Process": str(ev.get("process_name") or "N/A")
             })
-        st.dataframe(pd.DataFrame(t_rows), use_container_width=True)
+        st.dataframe(pd.DataFrame(t_rows), width=1200)
 
 # TAB 3: Forensic Reports
 with tab_reports:
