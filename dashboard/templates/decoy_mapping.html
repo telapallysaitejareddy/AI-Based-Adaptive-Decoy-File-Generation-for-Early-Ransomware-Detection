@@ -1,0 +1,68 @@
+{% extends "base.html" %}
+{% block title %}Source to Decoy Map{% endblock %}
+{% block crumb %}Source → Decoy Map{% endblock %}
+{% block body %}
+<div class="heading">
+  <div><small>TRACEABILITY & TRANSPARENCY</small><h1>Source → Decoy Map</h1>
+  <p>See exactly which original file each generated decoy was created to resemble.</p></div>
+  <span class="pill blue">{{mappings|length}} REGISTERED DECOYS</span>
+</div>
+<div class="notice">
+  <b>How to read this page</b>
+  <p>Each row connects a source/original file to its generated decoy using the database registration. The dashboard does not open or compare original file contents.</p>
+</div>
+{% if not has_source_column %}
+<div class="notice warn">
+  <b>Source mapping is not available for older records</b>
+  <p>Your current decoy_files table does not contain a source_path (or equivalent) column. Older decoys cannot be reliably paired after the fact. Newly generated decoys will appear here once the generator stores their source path.</p>
+</div>
+{% endif %}
+<section class="card tablecard">
+  <div class="cardhead">
+    <div><h3>Generated decoy relationships</h3><p>Newest registered decoys first · up to 500 records</p></div>
+    <input id="mappingSearch" placeholder="Search source or decoy...">
+  </div>
+  {% if mappings %}
+  <div class="tablewrap">
+    <table id="mappingTable">
+      <thead><tr><th>Original / source file</th><th class="arrowcol"></th><th>Generated decoy file</th><th>Status</th><th>Created at</th><th>Priority</th></tr></thead>
+      <tbody>
+      {% for m in mappings %}
+      <tr>
+        <td class="filepath">
+          <b>{{m.source}}</b>
+          <small>{% if m.has_source %}Recorded source path{% else %}Legacy record · source not stored{% endif %}</small>
+        </td>
+        <td class="arrowcol"><span class="maparrow">→</span></td>
+        <td class="filepath"><b>{{m.decoy}}</b><small>{{m.category}} · {{m.reason}}</small></td>
+        <td><span class="state {{m.status|string|lower}}">{{m.status}}</span></td>
+        <td>{{m.created_at}}</td>
+        <td>{{m.priority}}</td>
+      </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <div class="empty">No decoys have been registered in the database yet. Start the monitoring application and allow the automatic generator to create and register decoys.</div>
+  {% endif %}
+</section>
+<div class="notice warn">
+  <b>Important</b>
+  <p>A decoy file is a synthetic detection file, not a copy of the original. Do not open, edit or delete original files to test this feature. Use registered decoys only.</p>
+</div>
+{% endblock %}
+{% block scripts %}
+<script>
+document.addEventListener("DOMContentLoaded",()=>{
+ const input=document.getElementById("mappingSearch");
+ const table=document.getElementById("mappingTable");
+ if(input&&table) input.addEventListener("input",()=>{
+   const q=input.value.toLowerCase();
+   table.querySelectorAll("tbody tr").forEach(row=>{
+     row.style.display=row.innerText.toLowerCase().includes(q)?"":"none";
+   });
+ });
+});
+</script>
+{% endblock %}

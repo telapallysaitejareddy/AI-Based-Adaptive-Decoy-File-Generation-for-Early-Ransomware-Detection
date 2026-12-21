@@ -1,0 +1,6 @@
+{% extends "base.html" %}{% block title %}System Information{% endblock %}{% block crumb %}System Information{% endblock %}{% block body %}
+<div class="heading"><div><small>CONFIGURATION</small><h1>System Information</h1><p>Application configuration and database availability.</p></div><span class="pill green">LOCAL INSTANCE</span></div>
+<section class="card"><div class="cardhead"><div><h3>Project paths</h3><p>Resolved by the Flask application</p></div></div><div class="sysrow"><span>Project root</span><code>{{project}}</code></div><div class="sysrow"><span>SQLite database</span><code>{{db}}</code></div><div class="sysrow"><span>Database file</span><b>{{'Available' if not d.error else 'Unavailable'}}</b></div></section>
+<section class="card"><div class="cardhead"><div><h3>Database table availability</h3><p>Detected when this page loads</p></div></div>{% for name,ok in d.tables.items() %}<div class="sysrow"><span>{{name}}</span><span class="state {{'active' if ok else 'missing'}}">{{'Available' if ok else 'Not found'}}</span></div>{% else %}<div class="empty">Table information unavailable.</div>{% endfor %}</section>
+<div class="notice"><b>Privacy and safety</b><p>The dashboard runs on localhost and reads the project database. It does not upload file contents or expose the dashboard to your local network.</p></div>
+{% endblock %}

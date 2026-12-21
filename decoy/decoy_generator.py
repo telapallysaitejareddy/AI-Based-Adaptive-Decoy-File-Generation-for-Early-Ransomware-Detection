@@ -1,149 +1,349 @@
-import os
-from typing import List, Dict, Any, Optional
-
-from ai.name_generator import adapt_to_directory, generate_lure_names
-from ai.kmeans_model import DirectoryRiskClusterer
-from decoy.docx_generator import create_decoy_docx
-from decoy.excel_generator import create_decoy_excel
-from decoy.pdf_generator import create_decoy_pdf
-from decoy.image_generator import create_decoy_image
-from forensic.hashing import register_decoy, load_registry, save_registry
-from forensic.timeline import record_timeline_event
-
-
-def create_decoy_text(filepath: str, title: str = "Root Credentials & Master API Secrets") -> str:
-    """Fallback generator for plain text credentials/keys."""
-    os.makedirs(os.path.dirname(os.path.abspath(filepath)), exist_ok=True)
-    content = f"""# {title.upper()}
-# RESTRICTED ACCESS - SYSTEM RECOVERY ARCHIVE
-# GENERATED: 2026-Q1
-
-[AWS_PRODUCTION_CREDENTIALS]
-AWS_ACCESS_KEY_ID = AKIAIOSFODNN7EXAMPLE
-AWS_SECRET_ACCESS_KEY = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY
-AWS_DEFAULT_REGION = us-east-1
-
-[DATABASE_MASTER_URL]
-DB_PRIMARY_URL = postgresql://admin:P%40ssw0rd2026%21@db-cluster.enterprise.internal:5432/core_production
-
-[SSH_MASTER_KEY_VAULT]
-KEY_FINGERPRINT = SHA256:7mN4sB2xZ1qR8yE5vW0pL3kJ6hT9gF1dC4aX8uZ3yQ
-VAULT_PASSPHRASE = Ent3rpr!se-M@st3r-2026-S3cur3
 """
-    with open(filepath, "w", encoding="utf-8") as f:
-        f.write(content)
-    return os.path.abspath(filepath)
+Adaptive same-directory decoy generator with learned filename patterns.
+
+Learns naming tokens and separators from file paths already recorded in
+file_events and file_priority. It never opens or copies source-file contents.
+Each decoy is created beside its source and registered in SQLite.
+
+NOTE: For Office/PDF/image formats this prototype creates a synthetic
+placeholder file with the learned/original extension, not a valid document
+or image. A later format-specific generator is needed for valid decoy files.
+"""
+
+from __future__ import annotations
+
+import argparse
+import random
+import re
+import sqlite3
+import sys
+from collections import Counter, defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+DB_PATH = PROJECT_ROOT / "data" / "file_activity.db"
+USER_ROOT = Path.home().resolve()
+DEFAULT_COUNT = None
+MAX_COUNT = 100
+
+# These are common filename tokens, not a fixed suffix list used blindly.
+FALLBACK_TOKENS = (
+    "final", "updated", "backup", "revised", "draft", "old",
+    "latest", "copy", "archive", "2026", "v2"
+)
+TOKEN_RE = re.compile(r"[A-Za-z]+|\d{2,4}")
+INVALID_WINDOWS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
-def generate_single_decoy(filepath: str, category: str = "general") -> Optional[Dict[str, Any]]:
-    """
-    Generate a single decoy file based on its extension, and register baseline hash/entropy.
-    """
-    _, ext = os.path.splitext(filepath.lower())
-    norm_path = os.path.abspath(filepath)
-    title = os.path.splitext(os.path.basename(filepath))[0].replace("_", " ").title()
+def normalized(path: Path) -> str:
+    return str(path.resolve(strict=False)).casefold()
 
+
+def is_inside(path: Path, root: Path) -> bool:
     try:
-        if ext == ".docx":
-            create_decoy_docx(norm_path, title=title)
-        elif ext in [".xlsx", ".xls"]:
-            create_decoy_excel(norm_path, title=title)
-        elif ext == ".pdf":
-            create_decoy_pdf(norm_path, title=title)
-        elif ext in [".png", ".jpg", ".jpeg"]:
-            create_decoy_image(norm_path, title=title)
-        elif ext == ".txt":
-            create_decoy_text(norm_path, title=title)
-        else:
-            # Default to text
-            create_decoy_text(norm_path, title=title)
-
-        record = register_decoy(norm_path, file_type=ext.lstrip("."), category=category)
-        return record
-    except Exception as e:
-        print(f"[DECOY GENERATION ERROR] Could not create {filepath}: {e}")
-        return None
+        p = path.resolve(strict=False)
+        r = root.resolve(strict=False)
+        return p == r or r in p.parents
+    except (OSError, RuntimeError, ValueError):
+        return False
 
 
-def deploy_decoys_to_directory(directory_path: str, count: Optional[int] = None) -> List[Dict[str, Any]]:
-    """
-    Deploy an adaptive set of decoy honeypot files to a specific directory.
-    Uses AI name generation and directory risk assessment.
-    """
-    os.makedirs(directory_path, exist_ok=True)
-    clusterer = DirectoryRiskClusterer()
-    assessment = clusterer.assess_directory(directory_path)
+def ensure_schema(conn: sqlite3.Connection) -> None:
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS decoy_files (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            file_path TEXT NOT NULL UNIQUE,
+            file_name TEXT NOT NULL,
+            extension TEXT,
+            category TEXT,
+            created_at TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'ACTIVE'
+        )
+    """)
+    columns = {r[1] for r in conn.execute("PRAGMA table_info(decoy_files)")}
+    migrations = {
+        "source_path": "TEXT",
+        "priority_score": "REAL DEFAULT 0",
+        "generation_reason": "TEXT",
+    }
+    for name, kind in migrations.items():
+        if name not in columns:
+            conn.execute(f"ALTER TABLE decoy_files ADD COLUMN {name} {kind}")
+    conn.commit()
 
-    target_count = count if count is not None else assessment["recommended_decoys"]
-    lures = adapt_to_directory(directory_path, count=target_count)
 
-    deployed = []
-    for lure in lures:
-        filepath = os.path.join(directory_path, lure["filename"])
-        # Avoid overwriting regular non-decoy files
-        if os.path.exists(filepath):
+def get_filename_history(conn: sqlite3.Connection) -> list[str]:
+    """Collect names only; never read the contents of user files."""
+    names: list[str] = []
+
+    tables = {
+        r[0] for r in conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        )
+    }
+    if "file_events" in tables:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(file_events)")}
+        path_col = "file_path" if "file_path" in cols else None
+        if path_col:
+            rows = conn.execute(
+                "SELECT file_path FROM file_events "
+                "WHERE file_path IS NOT NULL ORDER BY rowid DESC LIMIT 50000"
+            ).fetchall()
+            names.extend(Path(r[0]).name for r in rows if r[0])
+
+    if "file_priority" in tables:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(file_priority)")}
+        if "file_path" in cols:
+            rows = conn.execute(
+                "SELECT file_path FROM file_priority "
+                "WHERE file_path IS NOT NULL ORDER BY priority_score DESC LIMIT 10000"
+            ).fetchall()
+            names.extend(Path(r[0]).name for r in rows if r[0])
+
+    return names
+
+
+def learn_naming_model(names: list[str]) -> dict:
+    """Learn token, separator and suffix preferences from observed names."""
+    token_counts: Counter[str] = Counter()
+    separator_counts: Counter[str] = Counter()
+    suffix_counts: Counter[str] = Counter()
+    transitions: dict[str, Counter[str]] = defaultdict(Counter)
+
+    for filename in names:
+        stem = Path(filename).stem
+        tokens = TOKEN_RE.findall(stem)
+        if not tokens:
             continue
 
-        record = generate_single_decoy(filepath, category=lure["category"])
-        if record:
-            deployed.append(record)
+        for token in tokens:
+            if len(token) > 1:
+                token_counts[token] += 1
 
-    record_timeline_event(
-        event_type="DECOYS_DEPLOYED",
-        severity="INFO",
-        description=f"Deployed {len(deployed)} adaptive decoy files to {directory_path}",
-        details={
-            "directory": directory_path,
-            "risk_priority": assessment["risk_priority"],
-            "count": len(deployed),
-            "files": [d["filename"] for d in deployed]
+        if "_" in stem:
+            separator_counts["_"] += 1
+        if " " in stem:
+            separator_counts[" "] += 1
+        if "-" in stem:
+            separator_counts["-"] += 1
+
+        if len(tokens) >= 2:
+            suffix_counts[tokens[-1]] += 1
+        for left, right in zip(tokens, tokens[1:]):
+            transitions[left.casefold()][right] += 1
+
+    if not token_counts:
+        token_counts.update({t: 1 for t in FALLBACK_TOKENS})
+    if not separator_counts:
+        separator_counts["_"] = 1
+
+    return {
+        "tokens": token_counts,
+        "separators": separator_counts,
+        "suffixes": suffix_counts,
+        "transitions": transitions,
+    }
+
+
+def choose_learned_suffix(model: dict, source_stem: str) -> str:
+    """Choose a suffix learned from user naming history, with safe fallback."""
+    suffixes: Counter[str] = model["suffixes"].copy()
+    source_tokens = {t.casefold() for t in TOKEN_RE.findall(source_stem)}
+
+    # Avoid simply repeating a token already present in the source filename.
+    for token in list(suffixes):
+        if token.casefold() in source_tokens:
+            del suffixes[token]
+
+    if suffixes:
+        return suffixes.most_common(min(12, len(suffixes)))[0][0]
+    return random.choice(FALLBACK_TOKENS)
+
+
+def build_decoy_name(source: Path, model: dict, occupied: set[str]) -> str:
+    stem = source.stem
+    suffix = choose_learned_suffix(model, stem)
+    separators: Counter[str] = model["separators"]
+    separator = separators.most_common(1)[0][0] if separators else "_"
+
+    # Preserve common capitalization style observed in the user's filenames.
+    if suffix.isalpha():
+        if suffix.isupper():
+            pass
+        elif suffix[:1].isupper():
+            suffix = suffix[:1].upper() + suffix[1:]
+        else:
+            suffix = suffix.lower()
+
+    candidate_stem = f"{stem}{separator}{suffix}"
+    candidate = f"{candidate_stem}{source.suffix}"
+    index = 2
+    while candidate.casefold() in occupied:
+        candidate = f"{candidate_stem}{separator}{index}{source.suffix}"
+        index += 1
+    return candidate
+
+
+def synthetic_placeholder(source_name: str) -> bytes:
+    stamp = datetime.now(timezone.utc).isoformat()
+    text = (
+        f"{Path(source_name).stem}\n"
+        "Synthetic placeholder generated for defensive security monitoring.\n"
+        f"Generated: {stamp}\n"
+        "No original user-file contents were read or copied.\n"
+        "Marker: ADAPTIVE_DECOY\n"
+    )
+    return text.encode("utf-8")
+
+
+def load_sources(conn: sqlite3.Connection, count: int | None = None) -> list[sqlite3.Row]:
+    tables = {r[0] for r in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"
+    )}
+    if "file_priority" not in tables:
+        raise RuntimeError(
+            "file_priority table not found. Run "
+            "python ai\\file_priority_analyzer.py first."
+        )
+
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(file_priority)")}
+    required = {"file_path", "priority_score"}
+    if not required.issubset(cols):
+        raise RuntimeError("file_priority is missing file_path or priority_score.")
+
+    total_expr = "total_events" if "total_events" in cols else "0"
+    rows = conn.execute(
+        f"SELECT file_path, priority_score, {total_expr} AS total_events "
+        "FROM file_priority ORDER BY priority_score DESC, total_events DESC "
+        "LIMIT 2000"
+    ).fetchall()
+
+    selected = []
+    seen = set()
+    for row in rows:
+        raw = row["file_path"]
+        if not raw:
+            continue
+        source = Path(raw).expanduser().resolve(strict=False)
+        key = normalized(source)
+        if key in seen:
+            continue
+        seen.add(key)
+        if not source.is_file():
+            continue
+        if not is_inside(source, USER_ROOT):
+            continue
+        if is_inside(source, PROJECT_ROOT):
+            continue
+        selected.append(row)
+        if count is not None and len(selected) >= max(count * 20, count):
+            break
+    return selected
+
+
+def create_decoys(count: int | None = None) -> list[dict]:
+    if count is not None and not 1 <= count <= MAX_COUNT:
+        raise ValueError(f"Count must be between 1 and {MAX_COUNT}.")
+    if not DB_PATH.exists():
+        raise FileNotFoundError(f"Database not found: {DB_PATH}")
+
+    created: list[dict] = []
+    with sqlite3.connect(DB_PATH, timeout=30) as conn:
+        conn.row_factory = sqlite3.Row
+        ensure_schema(conn)
+        model = learn_naming_model(get_filename_history(conn))
+        candidates = load_sources(conn, count)
+
+        active_rows = conn.execute(
+            "SELECT id, file_path, source_path FROM decoy_files "
+            "WHERE source_path IS NOT NULL AND status='ACTIVE'"
+        ).fetchall()
+        active_by_source = {
+            str(r[2]).casefold(): (r[0], Path(r[1])) for r in active_rows
         }
-    )
+        eligible = [r for r in candidates
+                    if str(Path(r["file_path"]).expanduser().resolve(strict=False)).casefold()
+                    not in active_by_source]
+        if count is None:
+            target_count = min(20, max(1, (len(eligible) + 49) // 50)) if eligible else 0
+        else:
+            target_count = count
 
-    return deployed
+        for row in eligible:
+            if len(created) >= target_count:
+                break
 
+            source = Path(row["file_path"]).expanduser().resolve(strict=False)
+            source_key = str(source).casefold()
+            if not source.is_file():
+                continue
 
-def deploy_default_decoys(base_dirs: Optional[List[str]] = None) -> List[Dict[str, Any]]:
-    """
-    Deploy decoys to default standard sensitive directories (e.g. project test folder, user documents).
-    """
-    if base_dirs is None:
-        user_home = os.environ.get("USERPROFILE", os.path.expanduser("~"))
-        base_dirs = [
-            os.path.join(os.path.dirname(os.path.dirname(__file__)), "test_environment"),
-            os.path.join(user_home, "Documents", "Sensitive_Work"),
-            os.path.join(user_home, "Desktop", "Confidential_Archive")
-        ]
+            folder = source.parent
+            if not folder.is_dir():
+                continue
 
-    all_deployed = []
-    for d in base_dirs:
-        try:
-            records = deploy_decoys_to_directory(d)
-            all_deployed.extend(records)
-        except Exception as e:
-            print(f"[DEPLOY WARNING] Could not deploy to {d}: {e}")
+            if source_key in active_by_source:
+                continue
+            occupied = {p.name.casefold() for p in folder.iterdir()}
+            decoy_name = build_decoy_name(source, model, occupied)
+            decoy_path = folder / decoy_name
 
-    return all_deployed
-
-
-def remove_all_decoys() -> int:
-    """
-    Safely delete all deployed decoy files recorded in the registry and clear registry.
-    """
-    registry = load_registry()
-    removed_count = 0
-    for path in list(registry.keys()):
-        if os.path.exists(path):
             try:
-                os.remove(path)
-                removed_count += 1
-            except Exception as e:
-                print(f"[CLEANUP ERROR] Could not remove {path}: {e}")
+                with decoy_path.open("xb") as output:
+                    output.write(synthetic_placeholder(source.name))
+            except (FileExistsError, OSError):
+                continue
 
-    save_registry({})
-    record_timeline_event(
-        event_type="DECOYS_CLEANED",
-        severity="INFO",
-        description=f"Removed {removed_count} decoy files from the system"
+            score = float(row["priority_score"] or 0)
+            reason = (
+                "Filename pattern learned from recorded user filenames; "
+                f"source activity priority={score:.2f}."
+            )
+
+            try:
+                conn.execute("""
+                        INSERT INTO decoy_files (
+                            file_path, file_name, extension, category,
+                            created_at, status, source_path,
+                            priority_score, generation_reason
+                        )
+                        VALUES (?, ?, ?, ?, ?, 'ACTIVE', ?, ?, ?)
+                """, (
+                    str(decoy_path.resolve()), decoy_path.name, source.suffix,
+                    source.parent.name, datetime.now(timezone.utc).isoformat(),
+                    str(source), score, reason,
+                ))
+                conn.commit()
+            except Exception:
+                if decoy_path.exists():
+                    decoy_path.unlink(missing_ok=True)
+                raise
+            created.append({
+                "source": source,
+                "decoy": decoy_path,
+                "score": score,
+                "reason": reason,
+            })
+
+    return created
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Learn user filename patterns and generate same-folder decoys."
     )
-    return removed_count
+    parser.add_argument("--count", type=int, default=None)
+    args = parser.parse_args()
+    results = create_decoys(args.count)
+    print(f"Generated {len(results)} decoy(s).")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        raise SystemExit(f"Adaptive decoy generation failed: {exc}")

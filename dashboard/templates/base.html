@@ -1,0 +1,15 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{% block title %}Overview{% endblock %} | DECOY AI</title>
+<link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="{{url_for('static',filename='css/style.css')}}"><script src="https://cdn.jsdelivr.net/npm/chart.js"></script></head><body>
+<div class="layout"><aside class="sidebar"><a class="brand" href="/"><span class="logo">D</span><span><b>DECOY AI</b><small>SECURITY PLATFORM</small></span></a>
+<div class="navtitle">WORKSPACE</div><nav>
+<a class="{{'active' if page=='overview' else ''}}" href="/">▦　Overview</a><a class="{{'active' if page=='ai' else ''}}" href="/ai-analysis">✧　AI Behaviour Analysis</a>
+<a class="{{'active' if page=='decoys' else ''}}" href="/decoys">▤　Decoy Manager</a><a class="{{'active' if page=='decoy_manager' else ''}}" href="/decoy-manager/">🗑　Decoy File Manager</a><a class="{{'active' if page=='mapping' else ''}}" href="/decoy-mapping">⇄　Source → Decoy Map</a><a class="{{'active' if page=='alerts' else ''}}" href="/alerts">◈　Threat Centre</a>
+<a class="{{'active' if page=='monitoring' else ''}}" href="/monitoring">⌁　File Monitoring</a><a class="{{'active' if page=='reports' else ''}}" href="/reports">▧　Reports</a></nav>
+<div class="navtitle sys">SYSTEM</div><nav><a class="{{'active' if page=='system' else ''}}" href="/system">⚙　System Information</a></nav>
+<div class="sidefoot"><span class="green-dot"></span><b>Local platform</b><small>Dashboard interface · v1.0</small></div></aside>
+<main><header class="topbar"><span>DECOY AI <i>/</i> {% block crumb %}Overview{% endblock %}</span><label><em></em> LOCAL ENVIRONMENT</label></header><section class="content">
+{% if d is defined and d and d.error %}<div class="notice error"><b>Database connection issue</b><br>{{d.error}}</div>{% endif %}
+{% block body %}{% endblock %}<footer>DECOY AI · Adaptive Decoy File Generation for Early Ransomware Detection <span>Local monitoring interface</span></footer></section></main></div>
+<script src="{{url_for('static',filename='js/app.js')}}"></script>{% block scripts %}{% endblock %}</body></html>

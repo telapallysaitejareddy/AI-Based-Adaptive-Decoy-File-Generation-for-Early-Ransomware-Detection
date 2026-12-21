@@ -1,318 +1,177 @@
+from contextlib import closing
 import os
+import secrets
 import sys
-import time
-import json
-import streamlit as st
-import pandas as pd
+from pathlib import Path
+import sqlite3
+from flask import Flask, render_template, jsonify
 
-# Add project root to sys.path so modules resolve cleanly
-ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-if ROOT_DIR not in sys.path:
-    sys.path.insert(0, ROOT_DIR)
+ROOT = Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from forensic.hashing import load_registry, verify_file_integrity
-from forensic.timeline import load_timeline, clear_timeline
-from forensic.report import list_reports
-from decoy.decoy_generator import deploy_default_decoys, remove_all_decoys, deploy_decoys_to_directory
-from monitoring.detector import RansomwareDetector
+from dashboard.decoy_manager_routes import decoy_manager_bp
 
-# Streamlit Page Config
-st.set_page_config(
-    page_title="AI Decoy Sentinel | Ransomware Detection",
-    page_icon="🛡️",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
+DB = ROOT / "data" / "file_activity.db"
+SECRET_KEY_FILE = ROOT / "data" / ".flask_secret"
 
-# Custom Cyber Styling
-st.markdown("""
-<style>
-    .reportview-container {
-        background: #0d1117;
-    }
-    .metric-card {
-        background: linear-gradient(135deg, #161b22 0%, #21262d 100%);
-        border: 1px solid #30363d;
-        border-radius: 10px;
-        padding: 18px;
-        text-align: center;
-        box-shadow: 0 4px 12px rgba(0,0,0,0.3);
-    }
-    .metric-val {
-        font-size: 2.2rem;
-        font-weight: 700;
-        color: #58a6ff;
-        margin: 5px 0;
-    }
-    .metric-label {
-        font-size: 0.85rem;
-        color: #8b949e;
-        text-transform: uppercase;
-        letter-spacing: 1px;
-    }
-    .alert-banner {
-        background: linear-gradient(90deg, rgba(218,54,51,0.2) 0%, rgba(218,54,51,0.05) 100%);
-        border-left: 5px solid #f85149;
-        padding: 15px 20px;
-        border-radius: 6px;
-        margin-bottom: 20px;
-    }
-</style>
-""", unsafe_allow_html=True)
 
-# Sidebar
-st.sidebar.image("https://img.icons8.com/fluency/96/shield.png", width=64)
-st.sidebar.title("AI Decoy Sentinel")
-st.sidebar.caption("Adaptive Honeypot & Early Ransomware Defense")
-st.sidebar.markdown("---")
+def load_or_create_secret_key():
+    """Return a stable SECRET_KEY from environment or persisted local key file."""
+    env_key = os.environ.get("DECOY_AI_SECRET_KEY") or os.environ.get("FLASK_SECRET_KEY")
+    if env_key:
+        return env_key
 
-test_env_dir = os.path.join(ROOT_DIR, "test_environment")
-st.sidebar.subheader("Deployment Target")
-target_folder = st.sidebar.text_input("Monitored Folder", value=test_env_dir)
+    if SECRET_KEY_FILE.is_file():
+        stored = SECRET_KEY_FILE.read_text(encoding="utf-8").strip()
+        if stored:
+            return stored
 
-col_s1, col_s2 = st.sidebar.columns(2)
-with col_s1:
-    if st.button("🚀 Deploy Decoys"):
-        with st.spinner("Generating adaptive lures..."):
-            new_decoys = deploy_decoys_to_directory(target_folder)
-            st.sidebar.success(f"Deployed {len(new_decoys)} decoys!")
-            time.sleep(0.5)
-            st.rerun()
+    generated = secrets.token_hex(32)
+    SECRET_KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    SECRET_KEY_FILE.write_text(generated, encoding="utf-8")
+    return generated
 
-with col_s2:
-    if st.button("🧹 Clear Decoys"):
-        count = remove_all_decoys()
-        st.sidebar.warning(f"Cleared {count} decoys.")
-        time.sleep(0.5)
-        st.rerun()
 
-st.sidebar.markdown("---")
-st.sidebar.info(
-    "💡 **How it works:**\n"
-    "1. AI generates realistic lure files (.docx, .xlsx, .pdf, .png).\n"
-    "2. Alphabetical traps intercept traversal ransomware.\n"
-    "3. Decoy breach immediately triggers process termination and forensic report."
-)
+app = Flask(__name__)
+app.secret_key = load_or_create_secret_key()
+app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 
-# Header
-st.title("🛡️ AI-Based Adaptive Decoy System")
-st.caption("Early Ransomware Intrusion Detection, Automated Process Mitigation & Forensic Analysis")
 
-# Metrics Data
-registry = load_registry()
-timeline = load_timeline()
-reports = list_reports()
+@decoy_manager_bp.context_processor
+def inject_dashboard_data():
+    return {"d": safe_data()}
 
-total_decoys = len(registry)
-compromised_decoys = [p for p in registry if verify_file_integrity(p).get("tampered")]
-threats_detected = len([t for t in timeline if t.get("severity") == "CRITICAL"])
 
-# Top Metrics Row
-m1, m2, m3, m4 = st.columns(4)
-with m1:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-label">Active Decoys</div>
-        <div class="metric-val">{total_decoys}</div>
-    </div>
-    """, unsafe_allow_html=True)
+if "decoy_manager" not in app.blueprints:
+    app.register_blueprint(decoy_manager_bp)
 
-with m2:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-label">Decoys Compromised</div>
-        <div class="metric-val" style="color: {'#f85149' if len(compromised_decoys) > 0 else '#3fb950'};">{len(compromised_decoys)}</div>
-    </div>
-    """, unsafe_allow_html=True)
+def connect():
+    if not DB.exists():
+        raise FileNotFoundError(f"Database not found: {DB}")
+    c = sqlite3.connect(DB, timeout=10)
+    c.row_factory = sqlite3.Row
+    return c
 
-with m3:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-label">Threats Intercepted</div>
-        <div class="metric-val" style="color: {'#f85149' if threats_detected > 0 else '#58a6ff'};">{threats_detected}</div>
-    </div>
-    """, unsafe_allow_html=True)
+def exists(c, table):
+    return c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,)).fetchone() is not None
 
-with m4:
-    st.markdown(f"""
-    <div class="metric-card">
-        <div class="metric-label">Defense Shield</div>
-        <div class="metric-val" style="color: #3fb950;">ARMED</div>
-    </div>
-    """, unsafe_allow_html=True)
+def cols(c, table):
+    return {r["name"] for r in c.execute(f'PRAGMA table_info("{table}")')} if exists(c, table) else set()
 
-st.write("")
+def count(c, table, condition=None):
+    if not exists(c, table): return 0
+    try:
+        return c.execute(f'SELECT COUNT(*) FROM "{table}"' + (f" WHERE {condition}" if condition else "")).fetchone()[0]
+    except sqlite3.Error:
+        return 0
 
-# Alert Banner if threats detected
-if threats_detected > 0:
-    latest_threat = [t for t in timeline if t.get("severity") == "CRITICAL"][-1]
-    st.markdown(f"""
-    <div class="alert-banner">
-        <h4 style="margin: 0; color: #f85149;">🚨 ACTIVE INTRUSION MITIGATED: {latest_threat.get('description')}</h4>
-        <p style="margin: 5px 0 0 0; color: #c9d1d9;">Offending Process: <code>{latest_threat.get('process_name', 'Unknown')}</code> (PID: {latest_threat.get('process_id', 'N/A')}) | Action: <strong>TERMINATED</strong></p>
-    </div>
-    """, unsafe_allow_html=True)
+def rows(c, table, order_options, limit=150):
+    if not exists(c, table): return []
+    names = cols(c, table)
+    order = next((x for x in order_options if x in names), None)
+    sql = f'SELECT * FROM "{table}"' + (f' ORDER BY "{order}" DESC' if order else "") + " LIMIT ?"
+    try: return [dict(x) for x in c.execute(sql, (limit,)).fetchall()]
+    except sqlite3.Error: return []
 
-# Main Navigation Tabs
-tab_inventory, tab_timeline, tab_reports, tab_simulator = st.tabs([
-    "📂 Decoy Inventory",
-    "⏱️ Attack Timeline",
-    "📑 Forensic Reports",
-    "🧪 Ransomware Simulator"
-])
+def overview():
+    with closing(connect()) as c:
+        with c:
+            dc, ac = cols(c, "decoy_files"), cols(c, "security_alerts")
+            total = count(c, "decoy_files")
+            active = count(c, "decoy_files", "UPPER(status)='ACTIVE'") if "status" in dc else 0
+            triggered = count(c, "decoy_files", "UPPER(status)='TRIGGERED'") if "status" in dc else 0
+            paths = []
+            if "file_path" in dc:
+                paths = [r[0] for r in c.execute("SELECT file_path FROM decoy_files WHERE file_path IS NOT NULL")]
+            return {
+                "decoys_total": total, "decoys_active": active, "decoys_triggered": triggered,
+                "alerts_total": count(c, "security_alerts"),
+                "alerts_new": count(c, "security_alerts", "UPPER(status)='NEW'") if "status" in ac else 0,
+                "events_total": count(c, "file_events"),
+                "priority_total": count(c, "file_priority"),
+                "cluster_total": count(c, "file_behavior_clusters"),
+                "watched_dirs": len({str(Path(p).parent).casefold() for p in paths if p}),
+                "alerts": rows(c, "security_alerts", ["detected_at", "id"], 6),
+                "events": rows(c, "file_events", ["timestamp", "id"], 8),
+                "tables": {t: exists(c, t) for t in ["file_events","file_priority","decoy_files","file_behavior_clusters","security_alerts"]}
+            }
 
-# TAB 1: Decoy Inventory
-with tab_inventory:
-    st.subheader("Deployed Decoy Canary Files")
-    if not registry:
-        st.info("No decoy files currently deployed. Click 'Deploy Decoys' in the sidebar to populate decoys.")
-    else:
-        decoy_rows = []
-        for path, meta in registry.items():
-            integrity = verify_file_integrity(path)
-            decoy_rows.append({
-                "Filename": str(meta.get("filename", "")),
-                "Type": str(meta.get("file_type", "")).upper(),
-                "Category": str(meta.get("category", "General")).title(),
-                "Status": str(integrity.get("status", "intact")).upper(),
-                "Baseline Entropy": float(meta.get("entropy_baseline") or 0.0),
-                "Current Entropy": float(integrity.get("current_entropy") or 0.0),
-                "Baseline SHA256": str((meta.get("sha256_baseline") or "")[:12] + "..."),
-                "Path": str(path)
-            })
-        df_decoys = pd.DataFrame(decoy_rows)
-        st.dataframe(df_decoys, width=1200)
+def safe_data():
+    try: return overview()
+    except Exception as e: return {"error": str(e), "tables": {}}
 
-# TAB 2: Attack Timeline
-with tab_timeline:
-    st.subheader("Real-Time Chronological Attack Timeline")
-    col_t1, col_t2 = st.columns([8, 2])
-    with col_t2:
-        if st.button("Clear Timeline Log"):
-            clear_timeline()
-            st.rerun()
+@app.route("/")
+def home(): return render_template("dashboard.html", page="overview", d=safe_data())
 
-    if not timeline:
-        st.info("No timeline events recorded yet.")
-    else:
-        t_rows = []
-        for ev in reversed(timeline):
-            pid_val = ev.get("process_id")
-            pid_str = str(pid_val) if pid_val is not None else "N/A"
-            t_rows.append({
-                "Timestamp": str(ev.get("timestamp", "")),
-                "Severity": str(ev.get("severity", "")),
-                "Event Type": str(ev.get("event_type", "")),
-                "Description": str(ev.get("description", "")),
-                "PID": pid_str,
-                "Process": str(ev.get("process_name") or "N/A")
-            })
-        st.dataframe(pd.DataFrame(t_rows), width=1200)
+@app.route("/ai-analysis")
+def ai():
+    with connect() as c:
+        p = rows(c, "file_priority", ["priority_score","score"], 100)
+        k = rows(c, "file_behavior_clusters", ["id"], 100)
+    return render_template("ai.html", page="ai", d=safe_data(), priority=p, clusters=k)
 
-# TAB 3: Forensic Reports
-with tab_reports:
-    st.subheader("Automated Incident Forensic Reports")
-    if not reports:
-        st.info("No forensic reports generated yet. Reports are compiled automatically upon decoy tampering.")
-    else:
-        report_names = [f"{r.get('report_id')} - {r.get('incident_name')}" for r in reports]
-        selected_report_name = st.selectbox("Select Report to Inspect", report_names)
-        selected_idx = report_names.index(selected_report_name)
-        report_data = reports[selected_idx]
+@app.route("/decoys")
+def decoys():
+    with connect() as c: r = rows(c, "decoy_files", ["created_at","id"], 200)
+    return render_template("table.html", page="decoys", title="Decoy Manager", subtitle="Registered decoy files", rows=r, d=safe_data())
 
-        r_col1, r_col2 = st.columns([7, 3])
-        with r_col1:
-            st.markdown(f"### Report `{report_data.get('report_id')}`")
-            st.markdown(f"**Date:** {report_data.get('generated_at')} | **Severity:** `{report_data.get('severity')}`")
-            st.markdown(f"**Mitigation Status:** `{report_data.get('mitigation_status')}`")
-            st.markdown(f"**Threat Process:** `{report_data.get('threat_process', {}).get('name')}` (PID: {report_data.get('threat_process', {}).get('pid')})")
-            st.markdown(f"> {report_data.get('conclusion')}")
+@app.route("/decoy-mapping")
+def decoy_mapping():
+    """Show the original source file paired with each generated decoy."""
+    with connect() as c:
+        available = cols(c, "decoy_files")
+        records = rows(c, "decoy_files", ["created_at", "id"], 500)
 
-            # Affected Decoys Table
-            if report_data.get("compromised_decoys"):
-                st.write("**Compromised Decoys Evidence:**")
-                st.json(report_data.get("compromised_decoys"))
+    mappings = []
+    for record in records:
+        source = record.get("source_path") or record.get("original_path") or record.get("source_file")
+        decoy = record.get("file_path") or record.get("decoy_path")
+        mappings.append({
+            "source": source or "Source path not recorded for this older decoy",
+            "decoy": decoy or "Decoy path unavailable",
+            "status": record.get("status", "Unknown"),
+            "created_at": record.get("created_at", "—"),
+            "category": record.get("category", "—"),
+            "priority": record.get("priority_score", "—"),
+            "reason": record.get("generation_reason", "—"),
+            "has_source": bool(source),
+        })
 
-        with r_col2:
-            st.write("**Export Report**")
-            json_str = json.dumps(report_data, indent=2)
-            st.download_button(
-                label="📥 Download JSON Report",
-                data=json_str,
-                file_name=f"{report_data.get('report_id')}.json",
-                mime="application/json"
-            )
-
-# TAB 4: Ransomware Attack Simulator
-with tab_simulator:
-    st.subheader("🧪 Safe Ransomware Attack Simulator")
-    st.write(
-        "Demonstrate the system's ability to intercept ransomware attacks in real time. "
-        "This tool safely simulates ransomware actions (encryption / extension renaming / data corruption) "
-        "on a decoy canary file to test the detection & forensic pipeline."
+    return render_template(
+        "decoy_mapping.html",
+        page="mapping",
+        d=safe_data(),
+        mappings=mappings,
+        has_source_column=bool({"source_path", "original_path", "source_file"} & available),
     )
 
-    if not registry:
-        st.warning("Please deploy decoys first before running the simulation.")
-    else:
-        decoy_options = list(registry.keys())
-        selected_decoy = st.selectbox(
-            "Select Decoy to Target in Simulation",
-            decoy_options,
-            format_func=lambda p: f"{os.path.basename(p)} ({p})"
-        )
+@app.route("/alerts")
+def alerts():
+    with connect() as c: r = rows(c, "security_alerts", ["detected_at","id"], 200)
+    return render_template("table.html", page="alerts", title="Threat Detection Centre", subtitle="Recorded suspicious interactions with registered decoys", rows=r, d=safe_data())
 
-        sim_type = st.radio(
-            "Simulation Attack Vector",
-            [
-                "Simulate Ransomware Encryption (High Entropy Write)",
-                "Simulate Ransomware Append Extension (.locked)",
-                "Simulate Ransomware Deletion"
-            ]
-        )
+@app.route("/monitoring")
+def monitoring():
+    with connect() as c: r = rows(c, "file_events", ["timestamp","id"], 200)
+    return render_template("table.html", page="monitoring", title="File Monitoring", subtitle="Filesystem events collected by Watchdog", rows=r, d=safe_data())
 
-        if st.button("💥 Launch Safe Attack Simulation"):
-            detector = RansomwareDetector(auto_mitigate=True)
-            current_pid = os.getpid()
-            current_name = "simulated_ransomware.exe"
+@app.route("/reports")
+def reports(): return render_template("reports.html", page="reports", d=safe_data())
 
-            if "High Entropy Write" in sim_type:
-                # Overwrite file with high-entropy pseudo-random bytes (simulating AES encryption)
-                with open(selected_decoy, "wb") as f:
-                    f.write(os.urandom(16384))
-                alert = detector.evaluate_event(
-                    event_type="FILE MODIFIED",
-                    src_path=selected_decoy,
-                    pid=current_pid,
-                    process_name=current_name
-                )
-                st.success("Simulated encryption payload executed on decoy!")
+@app.route("/system")
+def system(): return render_template("system.html", page="system", d=safe_data(), db=str(DB), project=str(ROOT))
 
-            elif "Append Extension" in sim_type:
-                new_path = selected_decoy + ".locked"
-                if os.path.exists(selected_decoy):
-                    os.rename(selected_decoy, new_path)
-                alert = detector.evaluate_event(
-                    event_type="FILE RENAMED / MOVED",
-                    src_path=selected_decoy,
-                    dest_path=new_path,
-                    pid=current_pid,
-                    process_name=current_name
-                )
-                st.success(f"Simulated renaming to {os.path.basename(new_path)} executed!")
+@app.route("/api/overview")
+def api():
+    try:
+        d = overview()
+        return jsonify({k:d[k] for k in ["decoys_total","decoys_active","decoys_triggered","alerts_total","alerts_new","events_total","priority_total","cluster_total","watched_dirs"]})
+    except Exception as e: return jsonify({"error":str(e)}), 500
 
-            elif "Deletion" in sim_type:
-                if os.path.exists(selected_decoy):
-                    os.remove(selected_decoy)
-                alert = detector.evaluate_event(
-                    event_type="FILE DELETED",
-                    src_path=selected_decoy,
-                    pid=current_pid,
-                    process_name=current_name
-                )
-                st.success("Simulated deletion executed!")
+@app.route("/health")
+def health(): return jsonify({"status":"ok","database_exists":DB.exists(),"database":str(DB)})
 
-            st.balloons()
-            st.info("Threat was intercepted! Check the **Threat Monitor**, **Timeline**, and **Forensic Reports** tabs.")
-            time.sleep(1.0)
-            st.rerun()
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=5000, debug=False, threaded=True)

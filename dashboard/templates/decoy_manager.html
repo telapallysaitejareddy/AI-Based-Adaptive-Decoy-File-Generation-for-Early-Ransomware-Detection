@@ -1,0 +1,829 @@
+{% extends "base.html" %}
+
+{% block title %}Decoy File Manager{% endblock %}
+{% block crumb %}Decoy File Manager{% endblock %}
+
+{% block body %}
+
+<style>
+.manager-metrics {
+    display: grid;
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 13px;
+    margin-bottom: 18px;
+}
+
+.manager-metric {
+    background: #fff;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    box-shadow: 0 7px 24px #1d30520a;
+    padding: 16px;
+}
+
+.manager-metric span {
+    display: block;
+    font-size: 10px;
+    color: #7c8a9d;
+    font-weight: 600;
+}
+
+.manager-metric b {
+    display: block;
+    font: 800 24px "Plus Jakarta Sans";
+    margin: 12px 0 4px;
+    color: var(--ink);
+}
+
+.manager-metric small {
+    font-size: 9px;
+    color: #9aa5b4;
+}
+
+.manager-metric.eligible b { color: #15803d; }
+.manager-metric.blocked b { color: #c94759; }
+.manager-metric.triggered b { color: #b45309; }
+
+.filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+}
+
+.filter-bar input,
+.filter-bar select {
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    padding: 8px 10px;
+    font: 11px "DM Sans", sans-serif;
+    color: var(--ink);
+    background: #fff;
+}
+
+.filter-bar input {
+    min-width: 220px;
+}
+
+.age-filter-panel {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 14px;
+    background: #f8faff;
+    border: 1px solid var(--line);
+    border-radius: 9px;
+    margin-bottom: 14px;
+}
+
+.age-filter-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+}
+
+.age-filter-controls label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--ink);
+}
+
+.age-filter-controls select,
+.age-filter-controls input[type="number"] {
+    border: 1px solid var(--line);
+    border-radius: 7px;
+    padding: 7px 9px;
+    font: 11px "DM Sans", sans-serif;
+    color: var(--ink);
+    background: #fff;
+}
+
+.age-filter-controls input[type="number"] {
+    width: 84px;
+}
+
+.age-filter-controls button {
+    padding: 7px 10px;
+    border: 1px solid var(--line);
+    background: #fff;
+    border-radius: 7px;
+    font: 10px "DM Sans", sans-serif;
+    font-weight: 600;
+    color: var(--ink);
+    cursor: pointer;
+}
+
+.age-filter-controls button:hover {
+    background: #edf3ff;
+    color: #356ae6;
+}
+
+.age-error {
+    color: #c94759;
+    font-size: 11px;
+    font-weight: 600;
+    margin-top: 6px;
+    display: none;
+}
+
+.age-error.visible {
+    display: block;
+}
+
+.table-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 14px;
+}
+
+.action-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+
+.action-buttons button,
+.cancel-link {
+    padding: 8px 12px;
+    border: 1px solid var(--line);
+    background: #fff;
+    border-radius: 7px;
+    font: 11px "DM Sans", sans-serif;
+    font-weight: 600;
+    color: var(--ink);
+    cursor: pointer;
+    text-decoration: none;
+    display: inline-block;
+}
+
+.action-buttons button:hover,
+.cancel-link:hover {
+    background: #f5f7fb;
+}
+
+.path-cell {
+    white-space: normal;
+    min-width: 190px;
+    max-width: 270px;
+    overflow-wrap: anywhere;
+    line-height: 1.45;
+}
+
+.name-cell {
+    white-space: normal;
+    min-width: 130px;
+    max-width: 190px;
+    overflow-wrap: anywhere;
+    font-weight: 600;
+    color: #35445b;
+}
+
+.verify-cell {
+    white-space: normal;
+    min-width: 170px;
+    max-width: 240px;
+}
+
+.verify-cell b {
+    display: block;
+    font-size: 10px;
+    color: #35445b;
+}
+
+.verify-cell small {
+    display: block;
+    font-size: 9px;
+    color: #8794a6;
+    margin-top: 3px;
+    line-height: 1.4;
+    overflow-wrap: anywhere;
+}
+
+.elig-badge {
+    display: inline-block;
+    padding: 4px 8px;
+    border-radius: 5px;
+    font-size: 9px;
+    font-weight: 800;
+    text-transform: uppercase;
+}
+
+.elig-eligible { background: #e8f7f0; color: #15803d; }
+.elig-blocked { background: #fff0f1; color: #c94759; }
+.elig-deleted { background: #f2f3f5; color: #6e7b8e; }
+
+.blocked-lock {
+    color: #9aa5b4;
+    font-weight: 700;
+}
+
+.delete-bar {
+    margin-top: 18px;
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+}
+
+.confirm-label {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 11px;
+    color: var(--ink);
+}
+
+.review-button {
+    background: #356ae6;
+    color: #fff;
+    border: 0;
+    border-radius: 8px;
+    padding: 11px 18px;
+    cursor: pointer;
+    font: 700 11px "DM Sans", sans-serif;
+}
+
+.review-button:disabled {
+    background: #cbd5e1;
+    cursor: not-allowed;
+}
+
+.delete-button {
+    background: #dc2626;
+    color: #fff;
+    border: 0;
+    border-radius: 8px;
+    padding: 11px 18px;
+    cursor: pointer;
+    font: 700 11px "DM Sans", sans-serif;
+}
+
+.delete-button:disabled {
+    background: #cbd5e1;
+    cursor: not-allowed;
+}
+
+.confirm-card {
+    border: 1px solid #f7d6dc;
+    background: #fffafb;
+    margin-bottom: 18px;
+}
+
+.notice.success {
+    background: #eaf8f2;
+    border-color: #c5ebd9;
+    color: #147454;
+}
+
+@media (max-width: 1200px) {
+    .manager-metrics {
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+    }
+}
+
+@media (max-width: 700px) {
+    .manager-metrics {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+</style>
+
+<div class="heading">
+    <div>
+        <small>DECOY LIFECYCLE &amp; SAFETY</small>
+        <h1>Decoy File Manager</h1>
+        <p>Inspect registered decoy files, verify provenance and markers, and safely remove only verified decoys.</p>
+    </div>
+    <span class="pill blue" id="visibleCounter">{{ decoys|length }} OF {{ counts.total }} SHOWN</span>
+</div>
+
+{% if message %}
+<div class="notice {{ 'success' if message_type == 'success' else ('warn' if message_type == 'warning' else '') }}">
+    <b>Operation status</b>
+    <p>{{ message }}</p>
+</div>
+{% endif %}
+
+{% if database_error %}
+<div class="notice error">
+    <b>Database error</b>
+    <p>{{ database_error }}</p>
+</div>
+{% endif %}
+
+{% if confirmation_items or confirmation_rejected %}
+<section class="card confirm-card">
+    <div class="cardhead">
+        <div>
+            <h3>Confirm Selected Decoy Deletions</h3>
+            <p>Verify the exact filenames and full paths before permanent physical removal</p>
+        </div>
+        <span class="pill blue">{{ confirmation_items|length }} ELIGIBLE SELECTED</span>
+    </div>
+
+    {% if confirmation_items %}
+    <form method="POST" id="confirmDeleteForm">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="action" value="execute">
+        <div class="tablewrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>ID</th>
+                        <th>Decoy Filename</th>
+                        <th>Full Decoy File Path</th>
+                        <th>Protected Original Source Path</th>
+                        <th>Verification</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for item in confirmation_items %}
+                    <tr>
+                        <td>
+                            {{ item.id }}
+                            <input type="hidden" name="decoy_ids" value="{{ item.id }}">
+                        </td>
+                        <td class="name-cell">{{ item.file_name }}</td>
+                        <td class="path-cell">{{ item.file_path }}</td>
+                        <td class="path-cell">{{ item.source_path }}</td>
+                        <td><span class="elig-badge elig-eligible">Verified Eligible</span></td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+
+        <div class="delete-bar">
+            <label class="confirm-label">
+                <input
+                    type="checkbox"
+                    name="confirm_delete"
+                    value="yes"
+                    required>
+                I confirm that I have reviewed the filenames and full paths above and want to permanently delete these {{ confirmation_items|length }} verified decoy file(s). Original source files will not be touched.
+            </label>
+            <div class="action-buttons">
+                <a class="cancel-link" href="/decoy-manager/">Cancel</a>
+                <button
+                    type="submit"
+                    class="delete-button"
+                    onclick="return confirmFinalDeletion({{ confirmation_items|length }})">
+                    Permanently Delete Verified Decoys
+                </button>
+            </div>
+        </div>
+    </form>
+    {% endif %}
+
+    {% if confirmation_rejected %}
+    <div style="margin-top:14px;">
+        <b style="font-size:11px;color:#b43e50;">Blocked selections excluded from deletion:</b>
+        {% for item in confirmation_rejected %}
+        <div style="padding:6px 0;font-size:10px;color:#58677c;">
+            ID {{ item.id }} ({{ item.file_name }}) — <span class="elig-badge elig-blocked">{{ item.reason }}</span> {{ item.message }}
+        </div>
+        {% endfor %}
+    </div>
+    {% endif %}
+</section>
+{% endif %}
+
+{% if results %}
+<section class="card tablecard" style="margin-bottom:18px;">
+    <div class="cardhead">
+        <div>
+            <h3>Deletion Results</h3>
+            <p>Individual outcome and audit result for each submitted decoy ID</p>
+        </div>
+        <span class="pill blue">{{ results|length }} PROCESSED</span>
+    </div>
+    <div class="tablewrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>ID</th>
+                    <th>Decoy Filename</th>
+                    <th>Full Decoy Path</th>
+                    <th>Result</th>
+                    <th>Details</th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for result in results %}
+                <tr>
+                    <td>{{ result.id }}</td>
+                    <td class="name-cell">{{ result.file_name }}</td>
+                    <td class="path-cell">{{ result.file_path }}</td>
+                    <td>
+                        {% if result.success %}
+                            <span class="elig-badge elig-eligible">SUCCESS</span>
+                        {% else %}
+                            <span class="elig-badge elig-blocked">FAILED</span>
+                        {% endif %}
+                    </td>
+                    <td class="path-cell">{{ result.message }}</td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</section>
+{% endif %}
+
+<div class="notice warn">
+    <b>Safety verification active</b>
+    <p>Only files verified via exact database registration, valid provenance, source-path separation, project protection, and the <code>Marker: ADAPTIVE_DECOY</code> signature are eligible for selection. Original personal files and legacy records without provenance remain blocked.</p>
+</div>
+
+<div class="manager-metrics">
+    <div class="manager-metric">
+        <span>Total registered decoys</span>
+        <b>{{ counts.total }}</b>
+        <small>Records in decoy_files</small>
+    </div>
+    <div class="manager-metric">
+        <span>Active decoys</span>
+        <b>{{ counts.active }}</b>
+        <small>Monitored for tampering</small>
+    </div>
+    <div class="manager-metric triggered">
+        <span>Triggered decoys</span>
+        <b>{{ counts.triggered }}</b>
+        <small>Alerted interactions</small>
+    </div>
+    <div class="manager-metric eligible">
+        <span>Verified deletion-eligible</span>
+        <b>{{ counts.eligible }}</b>
+        <small>Passed all safety checks</small>
+    </div>
+    <div class="manager-metric blocked">
+        <span>Blocked decoys</span>
+        <b>{{ counts.blocked }}</b>
+        <small>Protected or unverified</small>
+    </div>
+    <div class="manager-metric">
+        <span>Already deleted decoys</span>
+        <b>{{ counts.deleted }}</b>
+        <small>Removed &amp; audited</small>
+    </div>
+</div>
+
+<section class="card tablecard">
+    <div class="cardhead">
+        <div>
+            <h3>Registered Decoy Inventory</h3>
+            <p>Each record is evaluated against <code>validate_decoy_path()</code> before selection is allowed</p>
+        </div>
+        <div class="filter-bar">
+            <input type="text" id="decoySearch" placeholder="Search ID, filename, path, reason...">
+            <select id="statusFilter" aria-label="Filter by status">
+                <option value="ALL">All Statuses</option>
+                <option value="ACTIVE">ACTIVE</option>
+                <option value="TRIGGERED">TRIGGERED</option>
+                <option value="DELETING">DELETING</option>
+                <option value="DELETED">DELETED</option>
+            </select>
+            <select id="eligibilityFilter" aria-label="Filter by eligibility">
+                <option value="ALL">All Eligibility</option>
+                <option value="ELIGIBLE">Eligible Only</option>
+                <option value="BLOCKED">Blocked Only</option>
+                <option value="DELETED">Deleted Only</option>
+            </select>
+            <select id="priorityFilter" aria-label="Filter by AI priority">
+                <option value="ALL">All Priorities</option>
+                <option value="HIGH">High Priority (&ge; 20)</option>
+                <option value="MEDIUM">Medium Priority (5&ndash;19.99)</option>
+                <option value="LOW">Low Priority (&lt; 5)</option>
+            </select>
+        </div>
+    </div>
+
+    <div class="age-filter-panel">
+        <div>
+            <div class="age-filter-controls">
+                <label>
+                    <input
+                        type="checkbox"
+                        id="ageFilterEnabled"
+                        {% if age_filter.enabled %}checked{% endif %}>
+                    Decoy Age Filter
+                </label>
+                <select id="ageCondition" aria-label="Age condition">
+                    <option value="older" {% if age_filter.condition == 'older' %}selected{% endif %}>Older than X days</option>
+                    <option value="newer" {% if age_filter.condition == 'newer' %}selected{% endif %}>Newer than X days</option>
+                    <option value="exact" {% if age_filter.condition == 'exact' %}selected{% endif %}>Exactly X days old</option>
+                </select>
+                <input
+                    type="number"
+                    id="ageDays"
+                    min="1"
+                    step="1"
+                    value="{{ age_filter.days }}"
+                    aria-label="Age in days"
+                    placeholder="Days">
+                <span style="font-size:11px;color:#758399;">days</span>
+                <button type="button" onclick="toggleAllAges()">Show All Ages</button>
+                <button type="button" onclick="resetDefaultAgeFilter()">Default (45d)</button>
+            </div>
+            <div id="ageValidationError" class="age-error {% if age_filter.error %}visible{% endif %}">
+                {{ age_filter.error or '' }}
+            </div>
+        </div>
+        <span class="pill blue" id="ageFilterLabel">{{ age_filter.label }}</span>
+    </div>
+
+    <form method="POST" id="decoySelectForm">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="hidden" name="action" value="review">
+        <div class="table-actions">
+            <div class="action-buttons">
+                <button type="button" onclick="selectVisibleEligible(true)">
+                    Select Eligible Visible
+                </button>
+                <button type="button" onclick="selectVisibleEligible(false)">
+                    Clear Selection
+                </button>
+            </div>
+            <small id="selectionCounter" style="color:#758399;font-size:11px;">0 eligible decoy(s) selected</small>
+        </div>
+
+        <div class="tablewrap">
+            <table id="managerTable">
+                <thead>
+                    <tr>
+                        <th>Select</th>
+                        <th>ID</th>
+                        <th>Original Source Filename</th>
+                        <th>Generated Decoy Filename</th>
+                        <th>Original Source Path</th>
+                        <th>Generated Decoy Path</th>
+                        <th>Category</th>
+                        <th>Priority Score</th>
+                        <th>Age (Days)</th>
+                        <th>Current Status</th>
+                        <th>Verification Result</th>
+                        <th>Deletion Eligibility</th>
+                    </tr>
+                </thead>
+                <tbody>
+                {% for item in decoys %}
+                    <tr
+                        data-status="{{ item.status_upper }}"
+                        data-eligibility="{{ item.eligibility|upper }}"
+                        data-priority-tier="{{ item.priority_tier }}"
+                        data-age-days="{{ item.age_days if item.age_days is not none else '' }}"
+                    >
+                        <td>
+                            {% if item.is_eligible %}
+                                <input
+                                    type="checkbox"
+                                    name="decoy_ids"
+                                    value="{{ item.id }}"
+                                    class="decoy-check"
+                                    onchange="updateSelectionCount()">
+                            {% else %}
+                                <span class="blocked-lock" title="{{ item.verification_detail }}">—</span>
+                            {% endif %}
+                        </td>
+                        <td>{{ item.id }}</td>
+                        <td class="name-cell">{{ item.source_name }}</td>
+                        <td class="name-cell">{{ item.decoy_name }}</td>
+                        <td class="path-cell">{{ item.source_path or 'Not recorded' }}</td>
+                        <td class="path-cell">{{ item.file_path }}</td>
+                        <td>{{ item.category or '-' }}</td>
+                        <td>{{ '%.2f'|format(item.priority_score or 0) }}</td>
+                        <td class="verify-cell">
+                            {% if item.age_days is not none %}
+                                <b>{{ item.age_days }} {{ 'day' if item.age_days == 1 else 'days' }}</b>
+                            {% else %}
+                                <b>Unknown</b>
+                            {% endif %}
+                            <small>{{ item.created_at or '-' }}</small>
+                        </td>
+                        <td>
+                            <span class="state {{ item.status_upper|lower }}">
+                                {{ item.status_upper }}
+                            </span>
+                        </td>
+                        <td class="verify-cell">
+                            <b>{{ item.verification_result }}</b>
+                            <small>{{ item.verification_detail }}</small>
+                        </td>
+                        <td>
+                            <span class="elig-badge elig-{{ item.eligibility|lower }}">
+                                {{ item.eligibility }}
+                            </span>
+                        </td>
+                    </tr>
+                {% else %}
+                    <tr class="empty-row">
+                        <td colspan="12" class="empty">
+                            No registered decoy records found in the database.
+                        </td>
+                    </tr>
+                {% endfor %}
+                </tbody>
+            </table>
+        </div>
+
+        <div class="delete-bar">
+            <span style="font-size:11px;color:#758399;">
+                Next step: review exact filenames and full paths before confirming physical deletion.
+            </span>
+
+            <button
+                type="submit"
+                class="review-button"
+                id="reviewSubmitBtn"
+                {% if counts.eligible == 0 %}disabled{% endif %}
+                onclick="return confirmReviewSelection()">
+                Review Selected for Deletion
+            </button>
+        </div>
+    </form>
+</section>
+
+{% endblock %}
+
+{% block scripts %}
+<script>
+function validateAgeInput() {
+    const enabled = document.getElementById("ageFilterEnabled").checked;
+    const condition = document.getElementById("ageCondition").value;
+    const raw = (document.getElementById("ageDays").value || "").trim();
+    const errorEl = document.getElementById("ageValidationError");
+    const labelEl = document.getElementById("ageFilterLabel");
+
+    if (!enabled) {
+        errorEl.textContent = "";
+        errorEl.classList.remove("visible");
+        if (labelEl) {
+            labelEl.textContent = "All ages (filter off)";
+        }
+        return { enabled: false, valid: true, condition: condition, days: null };
+    }
+
+    if (!/^\d+$/.test(raw) || parseInt(raw, 10) < 1) {
+        errorEl.textContent = "Age value must be a positive integer (1 or greater).";
+        errorEl.classList.add("visible");
+        if (labelEl) {
+            labelEl.textContent = "Invalid age filter";
+        }
+        return { enabled: true, valid: false, condition: condition, days: null };
+    }
+
+    const days = parseInt(raw, 10);
+    const unit = days === 1 ? "day" : "days";
+    let label = "Exactly " + days + " " + unit + " old";
+    if (condition === "older") {
+        label = "Older than " + days + " " + unit;
+    } else if (condition === "newer") {
+        label = "Newer than " + days + " " + unit;
+    }
+
+    errorEl.textContent = "";
+    errorEl.classList.remove("visible");
+    if (labelEl) {
+        labelEl.textContent = label;
+    }
+    return { enabled: true, valid: true, condition: condition, days: days };
+}
+
+function matchesAgeFilter(ageText, ageState) {
+    if (!ageState.enabled) {
+        return true;
+    }
+    if (!ageState.valid) {
+        return false;
+    }
+    if (ageText === "" || ageText === undefined) {
+        return false;
+    }
+    const ageDays = parseInt(ageText, 10);
+    if (Number.isNaN(ageDays)) {
+        return false;
+    }
+    if (ageState.condition === "older") {
+        return ageDays > ageState.days;
+    }
+    if (ageState.condition === "newer") {
+        return ageDays < ageState.days;
+    }
+    return ageDays === ageState.days;
+}
+
+function applyFilters() {
+    const query = (document.getElementById("decoySearch").value || "").toLowerCase();
+    const statusFilter = document.getElementById("statusFilter").value;
+    const eligFilter = document.getElementById("eligibilityFilter").value;
+    const priorityFilter = document.getElementById("priorityFilter").value;
+    const ageState = validateAgeInput();
+    const rows = document.querySelectorAll("#managerTable tbody tr:not(.empty-row)");
+    let visible = 0;
+
+    rows.forEach(function(row) {
+        const textMatch = row.innerText.toLowerCase().includes(query);
+        const statusMatch = statusFilter === "ALL" || row.dataset.status === statusFilter;
+        const eligMatch = eligFilter === "ALL" || row.dataset.eligibility === eligFilter;
+        const priorityMatch = priorityFilter === "ALL" || row.dataset.priorityTier === priorityFilter;
+        const ageMatch = matchesAgeFilter(row.dataset.ageDays, ageState);
+        const show = textMatch && statusMatch && eligMatch && priorityMatch && ageMatch;
+        row.style.display = show ? "" : "none";
+        if (!show) {
+            const box = row.querySelector(".decoy-check");
+            if (box && box.checked) {
+                box.checked = false;
+            }
+        } else {
+            visible += 1;
+        }
+    });
+
+    const counter = document.getElementById("visibleCounter");
+    if (counter) {
+        counter.textContent = visible + " OF " + rows.length + " SHOWN";
+    }
+    updateSelectionCount();
+}
+
+function toggleAllAges() {
+    document.getElementById("ageFilterEnabled").checked = false;
+    applyFilters();
+}
+
+function resetDefaultAgeFilter() {
+    document.getElementById("ageFilterEnabled").checked = true;
+    document.getElementById("ageCondition").value = "exact";
+    document.getElementById("ageDays").value = "45";
+    applyFilters();
+}
+
+function updateSelectionCount() {
+    const selected = document.querySelectorAll(".decoy-check:checked").length;
+    const counter = document.getElementById("selectionCounter");
+    if (counter) {
+        counter.textContent = selected + " eligible decoy(s) selected";
+    }
+}
+
+function selectVisibleEligible(checked) {
+    document.querySelectorAll("#managerTable tbody tr").forEach(function(row) {
+        if (checked && row.style.display === "none") {
+            return;
+        }
+        const box = row.querySelector(".decoy-check");
+        if (box) {
+            box.checked = checked;
+        }
+    });
+    updateSelectionCount();
+}
+
+function confirmReviewSelection() {
+    const selected = document.querySelectorAll(".decoy-check:checked").length;
+    if (selected === 0) {
+        alert("Select at least one verified eligible decoy file.");
+        return false;
+    }
+    return true;
+}
+
+function confirmFinalDeletion(count) {
+    return confirm(
+        "Permanently delete " + count +
+        " verified decoy file(s) listed in the confirmation table? Original source files will not be touched."
+    );
+}
+
+document.addEventListener("DOMContentLoaded", function() {
+    [
+        "decoySearch",
+        "statusFilter",
+        "eligibilityFilter",
+        "priorityFilter",
+        "ageFilterEnabled",
+        "ageCondition",
+        "ageDays"
+    ].forEach(function(id) {
+        const el = document.getElementById(id);
+        if (el) {
+            el.addEventListener("input", applyFilters);
+            el.addEventListener("change", applyFilters);
+        }
+    });
+    applyFilters();
+});
+</script>
+{% endblock %}

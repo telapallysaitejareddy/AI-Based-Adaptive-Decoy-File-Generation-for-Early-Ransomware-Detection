@@ -1,190 +1,336 @@
-import os
-import time
-from typing import Dict, Any, Optional, List
-import psutil
 
-from ai.behavior_learning import ProcessBehaviorTracker
-from forensic.hashing import is_registered_decoy, verify_file_integrity
-from forensic.timeline import record_timeline_event
-from forensic.report import generate_forensic_report
+"""
+Distributed decoy-file monitoring and early attack detection.
 
-# Known ransomware extension suffixes
-RANSOMWARE_EXTENSIONS = {
-    ".locked", ".crypto", ".enc", ".crypted", ".crypt", ".ransom",
-    ".wnry", ".wncrypt", ".locky", ".cerber", ".zepto", ".djvu",
-    ".stop", ".phobos", ".dharma", ".makop", ".blackmatter"
-}
+Watches parent directories of registered ACTIVE decoys.
+Only exact registered decoy paths can trigger security alerts.
+Newly registered decoys are discovered automatically.
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+
+from watchdog.events import FileSystemEventHandler
+from watchdog.observers import Observer
 
 
-class RansomwareDetector:
-    """
-    Ransomware Detection Engine.
-    Analyzes file events, verifies decoy integrity, tracks behavior bursts,
-    and terminates offending processes to prevent data loss.
-    """
+# --------------------------------------------------
+# CONFIGURATION
+# --------------------------------------------------
 
-    def __init__(self, auto_mitigate: bool = True):
-        self.auto_mitigate = auto_mitigate
-        self.behavior_tracker = ProcessBehaviorTracker(window_seconds=4.0, burst_threshold=5)
-        self.active_alerts: List[Dict[str, Any]] = []
-        self.compromised_decoys: List[str] = []
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DB_PATH = PROJECT_ROOT / "data" / "file_activity.db"
+REFRESH_SECONDS = 5
 
-    def get_process_info_for_path(self, filepath: str) -> Optional[Dict[str, Any]]:
-        """
-        Attempt to find the active process holding an open handle to the file.
-        """
-        target_norm = os.path.normcase(os.path.abspath(filepath))
+logger = logging.getLogger("AI_Decoy.Detector")
+
+
+# --------------------------------------------------
+# DATABASE SETUP
+# --------------------------------------------------
+
+def initialize_database() -> None:
+    if not DB_PATH.exists():
+        raise FileNotFoundError(f"Database not found: {DB_PATH}")
+
+    with sqlite3.connect(DB_PATH, timeout=15) as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS security_alerts (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                decoy_id INTEGER,
+                file_path TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                severity TEXT NOT NULL,
+                description TEXT,
+                detected_at TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'NEW'
+            )
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_security_alerts_time
+            ON security_alerts(detected_at)
+        """)
+
+        connection.commit()
+
+
+# --------------------------------------------------
+# PATH / REGISTRY HELPERS
+# --------------------------------------------------
+
+def normalize_path(file_path: str | Path) -> str:
+    """Normalize a path for Windows case-insensitive matching."""
+    return str(Path(file_path).resolve(strict=False)).casefold()
+
+
+def get_active_decoy_directories() -> set[Path]:
+    """Get existing parent directories of ACTIVE registered decoys."""
+
+    with sqlite3.connect(DB_PATH, timeout=15) as connection:
+        rows = connection.execute("""
+            SELECT file_path
+            FROM decoy_files
+            WHERE status = 'ACTIVE'
+        """).fetchall()
+
+    directories: set[Path] = set()
+
+    for (file_path,) in rows:
+        if not file_path:
+            continue
+
         try:
-            for proc in psutil.process_iter(['pid', 'name', 'exe', 'cmdline']):
-                try:
-                    # Check open files if permissions allow
-                    open_files = proc.open_files()
-                    for f in open_files:
-                        if os.path.normcase(os.path.abspath(f.path)) == target_norm:
-                            return {
-                                "pid": proc.pid,
-                                "name": proc.name(),
-                                "path": proc.exe(),
-                                "command_line": " ".join(proc.cmdline() or [])
-                            }
-                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+            parent = Path(file_path).resolve(strict=False).parent
+
+            if parent.is_dir():
+                directories.add(parent)
+
+        except (OSError, RuntimeError, ValueError):
+            logger.exception("Could not resolve decoy directory: %s", file_path)
+
+    return directories
+
+
+# --------------------------------------------------
+# ALERT GENERATION
+# --------------------------------------------------
+
+def generate_alert(file_path: str, event_type: str) -> None:
+    """Create an alert only for an exact ACTIVE registered decoy."""
+
+    normalized_path = normalize_path(file_path)
+    timestamp = datetime.now(timezone.utc).isoformat()
+
+    descriptions = {
+        "MODIFIED": "Registered decoy file was modified.",
+        "DELETED": "Registered decoy file was deleted.",
+        "RENAMED": "Registered decoy file was renamed or moved.",
+    }
+
+    description = descriptions.get(
+        event_type,
+        "Unexpected activity detected on a registered decoy."
+    )
+
+    with sqlite3.connect(DB_PATH, timeout=15) as connection:
+        connection.execute("BEGIN IMMEDIATE")
+
+        row = connection.execute("""
+            SELECT id, file_path
+            FROM decoy_files
+            WHERE LOWER(file_path) = LOWER(?)
+              AND status = 'ACTIVE'
+            LIMIT 1
+        """, (normalized_path,)).fetchone()
+
+        if row is None:
+            connection.rollback()
+            return
+
+        decoy_id, registered_path = row
+
+        update = connection.execute("""
+            UPDATE decoy_files
+            SET status = 'TRIGGERED'
+            WHERE id = ? AND status = 'ACTIVE'
+        """, (decoy_id,))
+
+        if update.rowcount != 1:
+            connection.rollback()
+            return
+
+        connection.execute("""
+            INSERT INTO security_alerts (
+                decoy_id,
+                file_path,
+                event_type,
+                severity,
+                description,
+                detected_at,
+                status
+            )
+            VALUES (?, ?, ?, 'HIGH', ?, ?, 'NEW')
+        """, (
+            decoy_id,
+            registered_path,
+            event_type,
+            description,
+            timestamp,
+        ))
+
+        connection.commit()
+
+    logger.warning(
+        "SECURITY ALERT | Event=%s | Severity=HIGH | Decoy=%s | Time=%s",
+        event_type,
+        registered_path,
+        timestamp,
+    )
+
+
+# --------------------------------------------------
+# FILESYSTEM EVENT HANDLER
+# --------------------------------------------------
+
+class DecoyEventHandler(FileSystemEventHandler):
+    """Match filesystem events against registered decoy paths."""
+
+    def on_modified(self, event) -> None:
+        if not event.is_directory:
+            generate_alert(event.src_path, "MODIFIED")
+
+    def on_deleted(self, event) -> None:
+        if not event.is_directory:
+            generate_alert(event.src_path, "DELETED")
+
+    def on_moved(self, event) -> None:
+        if not event.is_directory:
+            generate_alert(event.src_path, "RENAMED")
+
+
+# --------------------------------------------------
+# DETECTOR HANDLE
+# --------------------------------------------------
+
+class DetectorHandle:
+    """Provides a clean shutdown interface for main.py."""
+
+    def __init__(
+        self,
+        observer: Observer,
+        refresh_thread: threading.Thread,
+        stop_event: threading.Event,
+    ):
+        self.observer = observer
+        self.refresh_thread = refresh_thread
+        self.stop_event = stop_event
+
+    def stop(self) -> None:
+        """Stop directory refresh and filesystem monitoring."""
+
+        self.stop_event.set()
+
+        if self.refresh_thread.is_alive():
+            self.refresh_thread.join(timeout=10)
+
+        if self.observer.is_alive():
+            self.observer.stop()
+            self.observer.join(timeout=10)
+
+        logger.info("Decoy detection monitoring stopped")
+
+
+# --------------------------------------------------
+# START / REFRESH MONITORING
+# --------------------------------------------------
+
+def start_monitoring() -> DetectorHandle:
+    initialize_database()
+
+    handler = DecoyEventHandler()
+    observer = Observer()
+    stop_event = threading.Event()
+
+    scheduled_directories: set[str] = set()
+    scheduled_lock = threading.Lock()
+
+    def schedule_registered_directories() -> None:
+        """Discover and watch newly registered decoy directories."""
+
+        for directory in get_active_decoy_directories():
+            key = normalize_path(directory)
+
+            with scheduled_lock:
+                if key in scheduled_directories:
                     continue
-        except Exception:
+
+                try:
+                    observer.schedule(
+                        handler,
+                        str(directory),
+                        recursive=False,
+                    )
+
+                    scheduled_directories.add(key)
+
+                    logger.info("Now monitoring decoy directory: %s", directory)
+
+                except (OSError, RuntimeError):
+                    logger.exception(
+                        "Could not monitor decoy directory: %s",
+                        directory,
+                    )
+
+    def refresh_worker() -> None:
+        """Periodically discover newly generated decoys."""
+
+        while not stop_event.wait(REFRESH_SECONDS):
+            try:
+                schedule_registered_directories()
+            except Exception:
+                logger.exception("Detector directory refresh failed")
+
+    # Schedule existing directories before starting the observer.
+    schedule_registered_directories()
+
+    observer.start()
+
+    refresh_thread = threading.Thread(
+        target=refresh_worker,
+        name="DecoyDirectoryRefresh",
+        daemon=True,
+    )
+
+    refresh_thread.start()
+
+    logger.info(
+        "Decoy detector started | Database=%s | Initial directories=%d",
+        DB_PATH,
+        len(scheduled_directories),
+    )
+
+    return DetectorHandle(
+        observer=observer,
+        refresh_thread=refresh_thread,
+        stop_event=stop_event,
+    )
+
+
+# --------------------------------------------------
+# STANDALONE EXECUTION
+# --------------------------------------------------
+
+if __name__ == "__main__":
+
+    logging.basicConfig(
+        filename=PROJECT_ROOT / "logs" / "application.log",
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(threadName)s: %(message)s",
+    )
+
+    handle = None
+
+    try:
+        handle = start_monitoring()
+
+        stop = threading.Event()
+
+        while not stop.wait(1):
             pass
 
-        # If handle not found directly, get current active non-system process as fallback candidate
-        return None
+    except KeyboardInterrupt:
+        logger.info("Standalone detector shutdown requested")
 
-    def mitigate_threat_process(self, pid: int, process_name: str) -> str:
-        """
-        Suspend or terminate malicious process immediately.
-        """
-        if pid <= 4 or (process_name.lower() in ["explorer.exe", "system", "svchost.exe"]):
-            return f"PROTECTED_PROCESS_SKIPPED (PID: {pid})"
+    except Exception:
+        logger.exception("Standalone detector failed")
+        raise
 
-        # If it's the current running Python process (e.g. running --simulate), contain without self-terminating
-        if pid == os.getpid():
-            return f"SIMULATED_PROCESS_TERMINATED (PID: {pid}, Name: {process_name})"
-
-        try:
-            p = psutil.Process(pid)
-            p.suspend()  # Freeze first to stop encryption threads immediately
-            p.terminate()  # Terminate cleanly
-            p.wait(timeout=2)
-            return f"PROCESS_TERMINATED (PID: {pid}, Name: {process_name})"
-        except psutil.TimeoutExpired:
-            try:
-                p.kill()  # Force kill if termination timed out
-                return f"PROCESS_KILLED_FORCEFULLY (PID: {pid})"
-            except Exception as e:
-                return f"FORCE_KILL_FAILED ({e})"
-        except Exception as e:
-            return f"MITIGATION_ERROR ({e})"
-
-    def evaluate_event(
-        self,
-        event_type: str,
-        src_path: str,
-        dest_path: Optional[str] = None,
-        pid: Optional[int] = None,
-        process_name: Optional[str] = None
-    ) -> Optional[Dict[str, Any]]:
-        """
-        Process a file event (CREATED, MODIFIED, DELETED, MOVED/RENAMED).
-        Returns alert payload if threat detected, None otherwise.
-        """
-        is_decoy_src = is_registered_decoy(src_path)
-        is_decoy_dest = is_registered_decoy(dest_path) if dest_path else False
-        is_decoy = is_decoy_src or is_decoy_dest
-
-        # Extension change detection (e.g. file.docx -> file.docx.locked)
-        is_ransom_ext = False
-        if dest_path:
-            _, ext = os.path.splitext(dest_path.lower())
-            if ext in RANSOMWARE_EXTENSIONS:
-                is_ransom_ext = True
-
-        # Process metadata discovery
-        proc_info = None
-        if pid:
-            try:
-                p = psutil.Process(pid)
-                proc_info = {
-                    "pid": pid,
-                    "name": process_name or p.name(),
-                    "path": p.exe(),
-                    "command_line": " ".join(p.cmdline() or [])
-                }
-            except Exception:
-                proc_info = {"pid": pid, "name": process_name or "Unknown", "path": "Unknown", "command_line": ""}
-        else:
-            proc_info = self.get_process_info_for_path(dest_path or src_path)
-
-        resolved_pid = proc_info.get("pid") if proc_info else None
-        resolved_name = proc_info.get("name") if proc_info else process_name
-
-        # Behavior analysis
-        behavior = self.behavior_tracker.record_activity(
-            pid=resolved_pid,
-            process_name=resolved_name,
-            event_type=event_type,
-            is_decoy=is_decoy or is_ransom_ext
-        )
-
-        # Threat condition:
-        # 1. Any direct interaction with a decoy file
-        # 2. Renaming a file to known ransomware extensions
-        # 3. High anomaly score burst from behavior tracker
-        if is_decoy or is_ransom_ext or behavior["is_threat"]:
-            threat_file = dest_path if dest_path else src_path
-            if is_decoy and threat_file not in self.compromised_decoys:
-                self.compromised_decoys.append(threat_file)
-
-            # Integrity check
-            integrity = verify_file_integrity(threat_file)
-
-            # Process mitigation
-            mitigation_result = "MONITORED_ONLY"
-            if self.auto_mitigate and resolved_pid:
-                mitigation_result = self.mitigate_threat_process(resolved_pid, resolved_name or "Unknown")
-
-            alert = {
-                "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-                "event_type": event_type,
-                "threat_file": threat_file,
-                "is_decoy": is_decoy,
-                "is_ransom_extension": is_ransom_ext,
-                "process_info": proc_info or {"pid": "UNKNOWN", "name": "Unknown", "path": "N/A"},
-                "integrity_report": integrity,
-                "anomaly_score": behavior["anomaly_score"],
-                "mitigation": mitigation_result
-            }
-
-            self.active_alerts.append(alert)
-
-            # Record in timeline
-            record_timeline_event(
-                event_type="RANSOMWARE_ATTACK_DETECTED",
-                severity="CRITICAL",
-                description=f"Ransomware activity detected on {os.path.basename(threat_file)} by {resolved_name or 'Unknown Process'}",
-                pid=resolved_pid,
-                process_name=resolved_name,
-                target_file=threat_file,
-                details=alert
-            )
-
-            # Generate Forensic Incident Report
-            generate_forensic_report(
-                incident_name=f"Ransomware Intrusion on {os.path.basename(threat_file)}",
-                threat_actor_process=proc_info,
-                compromised_decoys=self.compromised_decoys,
-                mitigation_action=mitigation_result,
-                detection_method=(
-                    "Adaptive Decoy Honeypot Integrity Breach"
-                    if is_decoy else "Anomalous Encryption Burst / Extension Modification"
-                )
-            )
-
-            return alert
-
-        return None
+    finally:
+        if handle is not None:
+            handle.stop()

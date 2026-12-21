@@ -1,0 +1,23 @@
+{% extends "base.html" %}{% block title %}Overview{% endblock %}{% block body %}
+<div class="heading"><div><small>SECURITY OPERATIONS</small><h1>Security Overview</h1><p>Monitor adaptive decoy generation, filesystem activity and detected threats.</p></div><span class="pill green">● DATABASE CONNECTED VIEW</span></div>
+<div class="hero"><div><small>ADAPTIVE DEFENCE PLATFORM</small><h2>Early detection starts<br>with intelligent decoys.</h2><p>Understand how file behaviour, adaptive decoy generation and decoy interaction detection work together.</p><a href="/reports">Explore system workflow　→</a></div><div class="hero-art"><div class="ring r1"></div><div class="ring r2"></div><div class="core">AI</div></div></div>
+<div class="section-title"><div><h2>System metrics</h2><p>Values read from your existing SQLite database.</p></div></div>
+<div class="metrics">
+<div class="metric"><span>▤　Registered decoys</span><b>{{d.decoys_total|default(0)}}</b><small>{{d.decoys_active|default(0)}} active</small></div>
+<div class="metric"><span>⌁　File events</span><b>{{d.events_total|default(0)}}</b><small>Recorded in file_events</small></div>
+<div class="metric"><span>◈　Security alerts</span><b>{{d.alerts_total|default(0)}}</b><small>{{d.alerts_new|default(0)}} new alerts</small></div>
+<div class="metric"><span>✧　Priority profiles</span><b>{{d.priority_total|default(0)}}</b><small>{{d.cluster_total|default(0)}} behaviour records</small></div></div>
+<div class="columns"><section class="card"><div class="cardhead"><div><h3>How the platform works</h3><p>Current prototype pipeline</p></div><span class="pill blue">WORKFLOW</span></div>
+<div class="steps"><div><i>01</i><span><b>Filesystem monitoring</b><small>Watchdog collects create, modify, delete and rename events.</small></span><label>Implemented</label></div>
+<div><i>02</i><span><b>Behaviour and priority analysis</b><small>Historical activity and file patterns help identify candidates.</small></span><label>Prototype</label></div>
+<div><i>03</i><span><b>Adaptive decoy generation</b><small>Decoys are created and registered in SQLite.</small></span><label>Implemented</label></div>
+<div><i>04</i><span><b>Decoy interaction detection</b><small>Registered decoy changes can generate security alerts.</small></span><label>Implemented</label></div></div></section>
+<section class="card"><div class="cardhead"><div><h3>Decoy status</h3><p>Registration state</p></div></div><div class="chartbox"><canvas id="decoysChart"></canvas><div class="chartcenter"><b>{{d.decoys_total|default(0)}}</b><small>Total decoys</small></div></div><div class="legend"><span>● Active <b>{{d.decoys_active|default(0)}}</b></span><span>● Triggered <b>{{d.decoys_triggered|default(0)}}</b></span></div></section></div>
+<div class="columns lower"><section class="card"><div class="cardhead"><div><h3>Recent security alerts</h3><p>Latest security_alerts records</p></div><a href="/alerts">View all →</a></div>
+{% if d.alerts %}<div class="tablewrap"><table><tr><th>Event</th><th>Severity</th><th>Detected at</th></tr>{% for r in d.alerts %}<tr><td>{{r.get('event_type','—')}}</td><td><span class="severity">{{r.get('severity','—')}}</span></td><td>{{r.get('detected_at','—')}}</td></tr>{% endfor %}</table></div>{% else %}<div class="empty">No security alerts currently recorded.</div>{% endif %}</section>
+<section class="card"><div class="cardhead"><div><h3>Recent file activity</h3><p>Latest file_events records</p></div><a href="/monitoring">View all →</a></div>
+{% if d.events %}{% for r in d.events %}<div class="event"><i></i><span><b>{{r.get('event_type','Event')}}</b><small>{{r.get('file_path','File path unavailable')}}</small></span><time>{{r.get('timestamp','')}}</time></div>{% endfor %}{% else %}<div class="empty">No file events found.</div>{% endif %}</section></div>
+{% endblock %}{% block scripts %}<script>
+const vals={{[d.decoys_active|default(0),d.decoys_triggered|default(0),(d.decoys_total|default(0))-(d.decoys_active|default(0))-(d.decoys_triggered|default(0))]|tojson}};
+if(window.Chart){new Chart(document.getElementById('decoysChart'),{type:'doughnut',data:{labels:['Active','Triggered','Other'],datasets:[{data:vals,backgroundColor:['#16a37a','#e15c6a','#e4e9f1'],borderWidth:0}]},options:{cutout:'76%',plugins:{legend:{display:false}},maintainAspectRatio:false}});}
+</script>{% endblock %}

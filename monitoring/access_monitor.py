@@ -1,6 +1,9 @@
-import os
+
 import time
+import sqlite3
 import xml.etree.ElementTree as ET
+from pathlib import Path
+from datetime import datetime, timezone
 
 import win32evtlog
 
@@ -10,12 +13,17 @@ import win32evtlog
 # ============================================================
 
 SECURITY_LOG = "Security"
+EVENT_ID = "4663"
 
-# Dynamically default to the current user's Documents folder, or override via env var
-DEFAULT_DOCS = os.path.join(os.environ.get("USERPROFILE", os.path.expanduser("~")), "Documents")
-MONITORED_ROOT = os.environ.get("DECOY_MONITORED_DIR", DEFAULT_DOCS)
+MONITORED_ROOT = r"C:\Users\saite\Documents"
 
-# Windows Security Event ID for object access
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DB_PATH = PROJECT_ROOT / "data" / "file_activity.db"
+
+NAMESPACE = {
+    "e": "http://schemas.microsoft.com/win/2004/08/events/event"
+}
+
 EVENT_QUERY = """
 <QueryList>
     <Query Id="0">
@@ -26,9 +34,79 @@ EVENT_QUERY = """
 </QueryList>
 """
 
-NAMESPACE = {
-    "e": "http://schemas.microsoft.com/win/2004/08/events/event"
-}
+
+# ============================================================
+# DATABASE
+# ============================================================
+
+def initialize_database():
+    """Create the database table if it does not already exist."""
+
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+
+    with sqlite3.connect(DB_PATH, timeout=10) as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS file_events (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                event_type TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                process_name TEXT,
+                process_id TEXT,
+                username TEXT,
+                access TEXT,
+                event_id TEXT,
+                record_id TEXT
+            )
+        """)
+
+    print(f"Database: {DB_PATH}")
+
+
+def save_event(data):
+    """Save a monitored file-access event to SQLite."""
+
+    object_name = data.get("ObjectName", "")
+
+    if not is_monitored_file(object_name):
+        return False
+
+    timestamp = data.get("timestamp") or datetime.now(
+        timezone.utc
+    ).isoformat()
+
+    try:
+        with sqlite3.connect(DB_PATH, timeout=10) as connection:
+            connection.execute("""
+                INSERT OR IGNORE INTO file_events (
+                    timestamp,
+                    event_type,
+                    file_path,
+                    process_name,
+                    process_id,
+                    username,
+                    access,
+                    event_id,
+                    record_id
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                timestamp,
+                "ACCESS",
+                object_name,
+                data.get("ProcessName", ""),
+                data.get("ProcessId", ""),
+                data.get("SubjectUserName", ""),
+                data.get("AccessList", ""),
+                EVENT_ID,
+                data.get("record_id", "")
+            ))
+
+        return True
+
+    except sqlite3.Error as error:
+        print(f"[DATABASE ERROR] {error}")
+        return False
 
 
 # ============================================================
@@ -36,9 +114,7 @@ NAMESPACE = {
 # ============================================================
 
 def parse_event(event_handle):
-    """
-    Convert a Windows Event Log event into a Python dictionary.
-    """
+    """Convert a Windows Event Log record into a dictionary."""
 
     xml_data = win32evtlog.EvtRender(
         event_handle,
@@ -46,37 +122,18 @@ def parse_event(event_handle):
     )
 
     root = ET.fromstring(xml_data)
-
     data = {}
 
-    # Event Record ID
-    event_record_id = root.find(
-        ".//e:System/e:EventRecordID",
-        NAMESPACE
-    )
+    record = root.find(".//e:System/e:EventRecordID", NAMESPACE)
+    if record is not None:
+        data["record_id"] = record.text or ""
 
-    if event_record_id is not None:
-        data["record_id"] = event_record_id.text
+    created = root.find(".//e:System/e:TimeCreated", NAMESPACE)
+    if created is not None:
+        data["timestamp"] = created.attrib.get("SystemTime", "")
 
-    # Timestamp
-    time_created = root.find(
-        ".//e:System/e:TimeCreated",
-        NAMESPACE
-    )
-
-    if time_created is not None:
-        data["timestamp"] = time_created.attrib.get(
-            "SystemTime",
-            ""
-        )
-
-    # Event Data
-    for item in root.findall(
-        ".//e:EventData/e:Data",
-        NAMESPACE
-    ):
+    for item in root.findall(".//e:EventData/e:Data", NAMESPACE):
         name = item.attrib.get("Name")
-
         if name:
             data[name] = item.text or ""
 
@@ -84,32 +141,27 @@ def parse_event(event_handle):
 
 
 # ============================================================
-# CHECK WHETHER FILE BELONGS TO MONITORED FOLDER
+# FILTER MONITORED FILES
 # ============================================================
 
 def is_monitored_file(object_name):
-    """
-    Check whether the accessed object is inside
-    the monitored folder.
-    """
+    """Return True for objects inside the monitored Documents folder."""
 
     if not object_name:
         return False
 
-    normalized_object = object_name.lower()
-    normalized_root = MONITORED_ROOT.lower()
+    root = MONITORED_ROOT.rstrip("\\").casefold()
+    path = object_name.rstrip("\\").casefold()
 
-    return normalized_object.startswith(normalized_root)
+    return path == root or path.startswith(root + "\\")
 
 
 # ============================================================
-# PRINT FILE ACCESS EVENT
+# DISPLAY EVENTS
 # ============================================================
 
 def print_file_access(data):
-    """
-    Display useful information from Event ID 4663.
-    """
+    """Display a matching file-access event."""
 
     object_name = data.get("ObjectName", "")
 
@@ -118,11 +170,10 @@ def print_file_access(data):
 
     print()
     print("=" * 80)
-    print("        WINDOWS FILE ACCESS DETECTED")
+    print("          WINDOWS FILE ACCESS DETECTED")
     print("=" * 80)
-
     print(f"Time       : {data.get('timestamp', 'Unknown')}")
-    print(f"Event ID   : 4663")
+    print(f"Event ID   : {EVENT_ID}")
     print(f"File       : {object_name}")
     print(f"Process    : {data.get('ProcessName', 'Unknown')}")
     print(f"Process ID : {data.get('ProcessId', 'Unknown')}")
@@ -130,18 +181,15 @@ def print_file_access(data):
     print(f"Access     : {data.get('AccessList', 'Unknown')}")
     print(f"AccessMask : {data.get('AccessMask', 'Unknown')}")
     print(f"Record ID  : {data.get('record_id', 'Unknown')}")
-
     print("=" * 80)
 
 
 # ============================================================
-# GET LATEST SECURITY EVENTS
+# READ WINDOWS SECURITY EVENTS
 # ============================================================
 
 def get_latest_events():
-    """
-    Retrieve the latest Event ID 4663 events.
-    """
+    """Retrieve the newest Event ID 4663 records."""
 
     query_handle = win32evtlog.EvtQuery(
         SECURITY_LOG,
@@ -150,14 +198,7 @@ def get_latest_events():
     )
 
     try:
-        events = win32evtlog.EvtNext(
-            query_handle,
-            100,
-            1000
-        )
-
-        return events
-
+        return win32evtlog.EvtNext(query_handle, 100, 1000)
     finally:
         query_handle.Close()
 
@@ -166,157 +207,70 @@ def get_latest_events():
 # MAIN MONITOR
 # ============================================================
 
-def monitor_file_access(target_folder=None, event_callback=None):
-    global MONITORED_ROOT
-    if target_folder:
-        MONITORED_ROOT = target_folder
+def monitor_file_access():
+    initialize_database()
 
     print("=" * 80)
     print("       AI DECOY SYSTEM - WINDOWS FILE ACCESS MONITOR")
     print("=" * 80)
-
     print(f"Monitoring folder : {MONITORED_ROOT}")
-    print("Event source      : Windows Security")
-    print("Event ID          : 4663")
-    print()
-
-    print("Initializing...")
-    print("Historical events will NOT be displayed.")
-    print("Waiting for NEW file-access events...")
-    print()
-
+    print(f"Event source      : Windows Security")
+    print(f"Event ID          : {EVENT_ID}")
+    print("New matching events will be displayed and saved to SQLite.")
     print("Press CTRL+C to stop.")
     print("=" * 80)
-
-    # --------------------------------------------------------
-    # Store already existing event IDs
-    # --------------------------------------------------------
 
     seen_records = set()
 
     try:
-
-        initial_events = get_latest_events()
-
-        for event in initial_events:
-
+        for event in get_latest_events():
             try:
                 data = parse_event(event)
-
                 record_id = data.get("record_id")
-
                 if record_id:
                     seen_records.add(record_id)
-
             except Exception:
-                pass
+                continue
 
-        print(
-            f"Initialized. Ignoring "
-            f"{len(seen_records)} existing events."
-        )
+        print(f"Initialized. Ignoring {len(seen_records)} existing events.")
 
     except Exception as error:
-
-        print(
-            f"[WARNING] Could not initialize "
-            f"event history: {error}"
-        )
-
-    # --------------------------------------------------------
-    # CONTINUOUS MONITORING
-    # --------------------------------------------------------
+        print(f"[WARNING] Could not initialize event history: {error}")
 
     while True:
-
         try:
+            events = get_latest_events()
 
-            query_handle = win32evtlog.EvtQuery(
-                SECURITY_LOG,
-                win32evtlog.EvtQueryReverseDirection,
-                EVENT_QUERY
-            )
+            for event in events:
+                try:
+                    data = parse_event(event)
+                    record_id = data.get("record_id", "")
 
-            try:
+                    if not record_id or record_id in seen_records:
+                        continue
 
-                events = win32evtlog.EvtNext(
-                    query_handle,
-                    100,
-                    1000
-                )
+                    seen_records.add(record_id)
 
-                for event in events:
-
-                    try:
-
-                        data = parse_event(event)
-
-                        record_id = data.get("record_id")
-
-                        # Skip events without record ID
-                        if not record_id:
-                            continue
-
-                        # Skip events already processed
-                        if record_id in seen_records:
-                            continue
-
-                        # Remember new event
-                        seen_records.add(record_id)
-
-                        # Display the event
+                    if is_monitored_file(data.get("ObjectName", "")):
                         print_file_access(data)
 
-                        # Notify external callback if configured
-                        if event_callback and is_monitored_file(data.get("ObjectName", "")):
-                            try:
-                                event_callback(data)
-                            except Exception as cb_err:
-                                print(f"[CALLBACK ERROR] {cb_err}")
+                        if save_event(data):
+                            print("[DATABASE] Event saved to SQLite.")
 
-                    except Exception as event_error:
+                except Exception as event_error:
+                    print(f"[EVENT ERROR] {event_error}")
 
-                        print(
-                            f"[EVENT ERROR] "
-                            f"{event_error}"
-                        )
-
-            finally:
-
-                query_handle.Close()
-
-            # Check every second
             time.sleep(1)
 
-        # ----------------------------------------------------
-        # CTRL+C
-        # ----------------------------------------------------
-
         except KeyboardInterrupt:
-
-            print()
-            print("=" * 80)
-            print("Stopping Windows File Access Monitor...")
-            print("=" * 80)
-
+            print("\nStopping Windows File Access Monitor...")
             break
 
-        # ----------------------------------------------------
-        # OTHER ERRORS
-        # ----------------------------------------------------
-
         except Exception as error:
-
-            print()
             print(f"[ERROR] {error}")
             print("Retrying in 2 seconds...")
-
             time.sleep(2)
 
-
-# ============================================================
-# PROGRAM ENTRY POINT
-# ============================================================
 
 if __name__ == "__main__":
     monitor_file_access()

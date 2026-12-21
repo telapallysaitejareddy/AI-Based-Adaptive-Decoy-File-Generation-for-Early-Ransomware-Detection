@@ -1,76 +1,182 @@
-import time
-from collections import defaultdict, deque
-from typing import Dict, Any, List, Optional
+
+import sqlite3
+from pathlib import Path
+
+import pandas as pd
+from sklearn.ensemble import IsolationForest
+
+# ============================================================
+# CONFIGURATION
+# ============================================================
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+DB_PATH = PROJECT_ROOT / "data" / "file_activity.db"
+
+MINIMUM_WINDOWS = 20
+CONTAMINATION = 0.05
 
 
-class ProcessBehaviorTracker:
-    """
-    Monitors process I/O rates and anomalies to distinguish legitimate user activity
-    from rapid automated ransomware encryption loops.
-    """
+# ============================================================
+# LOAD ACTIVITY FROM SQLITE
+# ============================================================
 
-    def __init__(self, window_seconds: float = 5.0, burst_threshold: int = 5):
-        self.window_seconds = window_seconds
-        self.burst_threshold = burst_threshold
-        # PID -> deque of timestamps
-        self.process_events: Dict[int, deque] = defaultdict(deque)
-        # Process names known to be standard benign Windows components
-        self.known_benign = {
-            "explorer.exe", "svchost.exe", "searchindexer.exe", "system",
-            "taskhostw.exe", "devenv.exe", "code.exe"
-        }
+def load_activity():
+    with sqlite3.connect(DB_PATH) as connection:
+        events = pd.read_sql_query(
+            """
+            SELECT timestamp, event_type, file_path
+            FROM file_events
+            WHERE timestamp IS NOT NULL
+            """,
+            connection,
+        )
 
-    def record_activity(self, pid: Optional[int], process_name: Optional[str], event_type: str, is_decoy: bool) -> Dict[str, Any]:
-        """
-        Record a file system event and compute anomaly score.
-        """
-        now = time.time()
-        pid_val = pid or 0
-        pname = (process_name or "").lower()
+    if events.empty:
+        return pd.DataFrame()
 
-        # Prune old events outside window
-        q = self.process_events[pid_val]
-        while q and now - q[0] > self.window_seconds:
-            q.popleft()
+    events["timestamp"] = pd.to_datetime(
+        events["timestamp"], utc=True, errors="coerce"
+    )
+    events = events.dropna(subset=["timestamp"])
 
-        q.append(now)
-        burst_count = len(q)
-        burst_rate = burst_count / max(self.window_seconds, 1.0)
+    if events.empty:
+        return pd.DataFrame()
 
-        # Baseline anomaly score calculation
-        anomaly_score = 0.0
-        reasons = []
+    events["event_type"] = (
+        events["event_type"].fillna("UNKNOWN").str.upper()
+    )
+    events["minute"] = events["timestamp"].dt.floor("min")
 
-        # Decoy touch is the highest confidence indicator
-        if is_decoy:
-            anomaly_score = 1.0
-            reasons.append(f"Direct interaction with decoy canary file ({event_type})")
-        else:
-            # Burst rate anomaly
-            if burst_count >= self.burst_threshold:
-                burst_factor = min(burst_count / self.burst_threshold, 3.0)
-                anomaly_score += 0.4 * burst_factor
-                reasons.append(f"Rapid file activity burst: {burst_count} operations in {self.window_seconds}s")
+    events["is_access"] = (events["event_type"] == "ACCESS").astype(int)
+    events["is_created"] = (events["event_type"] == "CREATED").astype(int)
+    events["is_modified"] = (events["event_type"] == "MODIFIED").astype(int)
+    events["is_deleted"] = (events["event_type"] == "DELETED").astype(int)
+    events["is_renamed"] = (events["event_type"] == "RENAMED").astype(int)
 
-            # Unknown process penalty
-            if pname and pname not in self.known_benign:
-                anomaly_score += 0.2
-            elif pname in self.known_benign:
-                anomaly_score = max(0.0, anomaly_score - 0.2)
+    features = events.groupby("minute").agg(
+        total_events=("event_type", "size"),
+        unique_paths=("file_path", "nunique"),
+        access_events=("is_access", "sum"),
+        created_events=("is_created", "sum"),
+        modified_events=("is_modified", "sum"),
+        deleted_events=("is_deleted", "sum"),
+        renamed_events=("is_renamed", "sum"),
+    )
 
-        anomaly_score = min(round(anomaly_score, 2), 1.0)
-        is_ransomware_threat = (is_decoy or (burst_count >= self.burst_threshold and anomaly_score >= 0.7))
+    return features.sort_index()
 
-        return {
-            "pid": pid_val,
-            "process_name": process_name or "Unknown",
-            "burst_count": burst_count,
-            "burst_rate_ops_sec": round(burst_rate, 2),
-            "anomaly_score": anomaly_score,
-            "is_threat": is_ransomware_threat,
-            "reasons": reasons
-        }
 
-    def reset(self):
-        """Reset behavior tracker history."""
-        self.process_events.clear()
+# ============================================================
+# AI ANOMALY ANALYSIS
+# ============================================================
+
+def analyze_activity():
+    if not DB_PATH.exists():
+        print(f"[ERROR] Database not found: {DB_PATH}")
+        return
+
+    features = load_activity()
+
+    if features.empty:
+        print("[INFO] No activity records found in the database.")
+        return
+
+    if len(features) < MINIMUM_WINDOWS:
+        print(f"[INFO] Only {len(features)} active minute-windows found.")
+        print(f"At least {MINIMUM_WINDOWS} are needed for this prototype.")
+        print("Continue monitoring activity and run the analysis again.")
+        return
+
+    model = IsolationForest(
+        n_estimators=100,
+        contamination=CONTAMINATION,
+        random_state=42,
+    )
+
+    predictions = model.fit_predict(features)
+    scores = model.decision_function(features)
+
+    results = features.copy()
+    results["anomaly"] = (predictions == -1).astype(int)
+    results["anomaly_score"] = scores
+    results = results.reset_index()
+
+    with sqlite3.connect(DB_PATH, timeout=10) as connection:
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS anomaly_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                window_start TEXT NOT NULL,
+                total_events INTEGER,
+                unique_paths INTEGER,
+                access_events INTEGER,
+                created_events INTEGER,
+                modified_events INTEGER,
+                deleted_events INTEGER,
+                renamed_events INTEGER,
+                anomaly INTEGER,
+                anomaly_score REAL
+            )
+        """)
+
+        connection.execute("DELETE FROM anomaly_results")
+
+        rows = [
+            (
+                row["minute"].isoformat(),
+                int(row["total_events"]),
+                int(row["unique_paths"]),
+                int(row["access_events"]),
+                int(row["created_events"]),
+                int(row["modified_events"]),
+                int(row["deleted_events"]),
+                int(row["renamed_events"]),
+                int(row["anomaly"]),
+                float(row["anomaly_score"]),
+            )
+            for _, row in results.iterrows()
+        ]
+
+        connection.executemany("""
+            INSERT INTO anomaly_results (
+                window_start, total_events, unique_paths,
+                access_events, created_events, modified_events,
+                deleted_events, renamed_events, anomaly, anomaly_score
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, rows)
+
+    flagged = results[results["anomaly"] == 1].sort_values(
+        "anomaly_score"
+    )
+
+    print("\n" + "=" * 60)
+    print("AI-BASED FILE BEHAVIOR ANALYSIS")
+    print("=" * 60)
+    print(f"Active minute-windows analyzed: {len(results)}")
+    print(f"Unusual windows flagged: {len(flagged)}")
+    print("Results saved to the anomaly_results table.")
+
+    if not flagged.empty:
+        print("\nMost unusual activity windows:")
+        print(
+            flagged[
+                [
+                    "minute",
+                    "total_events",
+                    "unique_paths",
+                    "created_events",
+                    "modified_events",
+                    "deleted_events",
+                    "renamed_events",
+                    "anomaly_score",
+                ]
+            ].head(10).to_string(index=False)
+        )
+    else:
+        print("\nNo unusual windows were flagged in this run.")
+
+    print("\nNote: An anomaly is not proof of a ransomware attack.")
+
+
+if __name__ == "__main__":
+    analyze_activity()
